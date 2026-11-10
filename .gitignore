@@ -1,0 +1,22 @@
+# Build trees (one per CMake preset)
+build/
+build-*/
+CMakeUserPresets.json
+
+# Editor / tooling
+.DS_Store
+.cache/
+.idea/
+.vscode/*
+!.vscode/extensions.json
+compile_commands.json
+
+# Polyscope / ImGui window state
+.polyscope.ini
+imgui.ini
+
+# Simulation output (frames, meshes, videos for rendering)
+output/
+*.mp4
+*.obj
+*.ply
