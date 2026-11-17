@@ -21,6 +21,17 @@ RodEnergy::RodEnergy(const Rod& rod)
         const Eigen::Vector3<T> b = element.variables(e + 1).template head<3>();  //  node e+1
         return energy::stretch<T>(a, b, r->restEdgeLength(static_cast<int>(e)), r->material().stretchStiffness());
     });
+
+    // Bending: one element per interior node i = 1 .. N-2 using nodes i-1, i, i+1.
+    function_.add_elements<3>(TinyAD::range(rod.numNodes() - 2), [r](auto& element) -> TINYAD_SCALAR_TYPE(element)
+    {
+        using T = TINYAD_SCALAR_TYPE(element);
+        const Eigen::Index i = element.handle + 1;
+        const Eigen::Vector3<T> a = element.variables(i - 1).template head<3>();  //  node i-1
+        const Eigen::Vector3<T> b = element.variables(i).template head<3>();      //  node i
+        const Eigen::Vector3<T> c = element.variables(i + 1).template head<3>();  //  node i+1
+        return energy::bend<T>(a, b, c, r->nodeLength(static_cast<int>(i)), r->material().bendStiffness());
+    });
 }
 
 double RodEnergy::value(const VecX& q) const
