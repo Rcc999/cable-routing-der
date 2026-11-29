@@ -2,26 +2,36 @@
 
 #include <Eigen/SparseCholesky>
 
-Simulator::Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions)
-    : rod_(rod), bc_(boundaryConditions), energy_(rod_)
+#include <cmath>
+#include <utility>
+
+Simulator::Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions, BoundaryUpdater bcUpdater)
+    : rod_(rod), bc_(boundaryConditions), energy_(rod_), bcUpdater_(std::move(bcUpdater))
 {
+    // The last node's theta has no associated edge and must always stay fixed.
+    bc_.fixUnusedLastTheta(rod_.numNodes());
 }
 
 void Simulator::step()
 {
     const double h = timeStep;
+    const double nextTime = time_ + h;
     const VecX& M = rod_.massPerDof();
     const VecX fg = gravityForce();
 
-    // Prediction: where the rod goes if it just keeps its velocity
+    // Update time-varying boundary conditions to the target time t + h.
+    if (bcUpdater_)
+        bcUpdater_(nextTime, bc_);
+
+    // Prediction: where the rod goes if it just keeps its velocity.
     const VecX qPrev = rod_.q;
     const VecX qHat = rod_.q + h * rod_.v;
 
-    // Start Newton from the prediction, with fixed unknowns at their values
+    // Start Newton from the prediction, with fixed unknowns at their prescribed values.
     VecX q = qHat;
     bc_.apply(q);
 
-    // M / h^2 as a sparse diagonal matrix added to the energy Hessian every iteration
+    // M / h^2 as a sparse diagonal matrix added to the energy Hessian every iteration.
     SparseMat inertiaHessian(rod_.numDofs(), rod_.numDofs());
     inertiaHessian.setIdentity();
     inertiaHessian.diagonal() = M / (h * h);
@@ -34,16 +44,23 @@ void Simulator::step()
 
     for (int it = 0; it < newton.maxIterations; ++it)
     {
-        // Gradient and Hessian of Phi
-        double energy;
-        VecX energyGradient;
-        SparseMat energyHessian;
-        energy_.evalWithHessian(q, energy, energyGradient, energyHessian);
+        auto assembleSystem = [&](bool projectHessian, VecX& gOut, SparseMat& HOut)
+        {
+            double energy = 0.0;
+            VecX energyGradient;
+            SparseMat energyHessian;
+            energy_.evalWithHessian(q, energy, energyGradient, energyHessian, projectHessian);
+            gOut = M.cwiseProduct(q - qHat) / (h * h) - fg + energyGradient;
+            HOut = energyHessian + inertiaHessian;
+        };
 
-        VecX g = M.cwiseProduct(q - qHat) / (h * h) - fg + energyGradient;
-        SparseMat H = energyHessian + inertiaHessian;
+        // Try exact Hessian first for quadratic Newton convergence; fall back to
+        // per-element SPD projection whenever the exact Hessian is indefinite.
+        VecX g;
+        SparseMat H;
+        assembleSystem(/*projectHessian=*/false, g, H);
 
-        // Remove fixed unknowns, then check convergence
+        // Remove fixed unknowns, then check convergence.
         bc_.zeroFixed(g);
         report_.gradientNorm = g.lpNorm<Eigen::Infinity>();
         if (report_.gradientNorm < newton.gradientTolerance)
@@ -53,24 +70,40 @@ void Simulator::step()
         }
         bc_.maskHessian(H);
 
-        // Newton direction: H dq = -g
         solver.compute(H);
-        if (solver.info() != Eigen::Success)
-            break;
-        const VecX dq = solver.solve(-g);
+        VecX dq;
+        bool validStep = (solver.info() == Eigen::Success && solver.vectorD().minCoeff() > 0.0);
+        if (validStep)
+        {
+            dq = solver.solve(-g);
+            validStep = dq.allFinite() && (g.dot(dq) < 0.0);
+        }
 
-        // Line search till Phi goes down
+        if (!validStep)
+        {
+            assembleSystem(/*projectHessian=*/true, g, H);
+            bc_.zeroFixed(g);
+            bc_.maskHessian(H);
+            solver.compute(H);
+            if (solver.info() != Eigen::Success)
+                break;
+            dq = solver.solve(-g);
+            if (!dq.allFinite() || g.dot(dq) >= 0.0)
+                break;
+        }
+
+        // Backtracking line search until Phi decreases and is finite.
         double alpha = 1.0;
         VecX qNew = q + dq;
         double phiNew = objective(qNew, qHat, fg);
-        for (int k = 0; k < newton.maxLineSearchHalvings && phiNew > phi; ++k)
+        for (int k = 0; k < newton.maxLineSearchHalvings && (!std::isfinite(phiNew) || phiNew > phi); ++k)
         {
             alpha *= 0.5;
             qNew = q + alpha * dq;
             phiNew = objective(qNew, qHat, fg);
         }
-        if (phiNew > phi)
-            break; 
+        if (!std::isfinite(phiNew) || phiNew > phi)
+            break;
 
         q = qNew;
         phi = phiNew;
@@ -86,7 +119,8 @@ void Simulator::step()
 
     rod_.v = (q - qPrev) / h;
     rod_.q = q;
-    time_ += h;
+    rod_.updateFrames();
+    time_ = nextTime;
 }
 
 VecX Simulator::gravityForce() const
@@ -118,4 +152,19 @@ double Simulator::gravitationalEnergy() const
 double Simulator::elasticEnergy() const
 {
     return energy_.value(rod_.q);
+}
+
+double Simulator::stretchEnergy() const
+{
+    return energy_.stretchValue(rod_.q);
+}
+
+double Simulator::bendEnergy() const
+{
+    return energy_.bendValue(rod_.q);
+}
+
+double Simulator::twistEnergy() const
+{
+    return energy_.twistValue(rod_.q);
 }

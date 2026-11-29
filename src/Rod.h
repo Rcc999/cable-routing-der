@@ -9,26 +9,32 @@
 struct Material
 {
     double radius = 1e-3;        // in [m]
-    double density = 2000.0;     // in  [kg/m^3]
-    double youngsModulus = 1e8;  // in [Pa]
+    double density = 2000.0;     // in [kg/m^3]
+    double youngsModulus = 1e8;  // E in [Pa]
+    double poissonRatio = 0.35;  // nu (dimensionless)
 
     double area() const { return std::numbers::pi * radius * radius; }
+    double shearModulus() const { return youngsModulus / (2.0 * (1.0 + poissonRatio)); }
 
-    // stretch stiffness
+    // Stretch stiffness: E * A
     double stretchStiffness() const { return youngsModulus * area(); }
 
-    // resistance to bending
+    // Bending stiffness: E * I = E * pi * r^4 / 4
     double bendStiffness() const { return youngsModulus * std::numbers::pi * std::pow(radius, 4) / 4.0; }
+
+    // Twisting stiffness: G * J = G * pi * r^4 / 2
+    double twistStiffness() const { return shearModulus() * std::numbers::pi * std::pow(radius, 4) / 2.0; }
 };
 
 // DER: N nodes joined by N-1 edges.
 //
 // Unknowns stored in q (size 4N) as (x, y, z, theta) per node, where
-// theta_i is angle of edge i (from node i to i+1). The last node's theta
-// belongs to no edge and stays fixed. v has the same layout as q.
+// theta_i is the angle of edge i (from node i to i+1) relative to its
+// time-parallel reference frame (refTangents_[i], refDirectors_[i]).
+// The last node's theta belongs to no edge and stays fixed.
 //
-// Rest values (rest lengths, masses) are computed once from the shape the rod
-// is created in: that shape is its stress-free rest shape.
+// Rest values (rest lengths, masses) and initial space-parallel reference frames
+// are computed once from the shape the rod is created in.
 class Rod
 {
 public:
@@ -46,19 +52,37 @@ public:
     static int dofTheta(int node) { return kDofsPerNode * node + 3; }
 
     Vec3 position(int node) const { return q.segment<3>(dofX(node)); }
+    double theta(int edge) const { return q[dofTheta(edge)]; }
     MatX3 positions() const;
 
     // Current strain |e| / |e_rest| - 1 of every edge.
     VecX edgeStrains() const;
 
+    // Current material frame director m1 of every edge (size (N-1) x 3).
+    MatX3 materialDirectors() const;
+
+    // Current discrete twist tau_i = theta_i - theta_{i-1} + m_ref[i] at each node (0 at endpoints).
+    VecX nodeTwists() const;
+
     const Material& material() const { return material_; }
     double restEdgeLength(int edge) const { return restEdgeLengths_[edge]; }
 
-    // Voronoi length of a node
+    // Voronoi length of a node.
     double nodeLength(int node) const { return nodeLengths_[node]; }
 
+    // Reference frames committed at the end of the previous time step.
+    Vec3 refTangent(int edge) const { return refTangents_.row(edge).transpose(); }
+    Vec3 refDirector(int edge) const { return refDirectors_.row(edge).transpose(); }
+    double refTwist(int node) const { return refTwists_[node]; }
+
+    // Time-parallel transport reference frames to the current state q and update reference twists.
+    void updateFrames();
+
+    // Apply a rigid motion (R, shift) to node positions and reference frames (leaving theta & m_ref invariant).
+    void applyRigidMotion(const Mat3& rotation, const Vec3& translation);
+
     // Diagonal of the mass matrix, one entry per dof: node mass for x, y, z
-    // and  edge's rotational inertia for theta.
+    // and edge's rotational inertia for theta.
     const VecX& massPerDof() const { return mass_; }
     double totalMass() const;
 
@@ -70,4 +94,7 @@ private:
     VecX restEdgeLengths_;  // size N-1
     VecX nodeLengths_;      // size N
     VecX mass_;             // size 4N
+    MatX3 refTangents_;     // size (N-1) x 3
+    MatX3 refDirectors_;    // size (N-1) x 3
+    VecX refTwists_;        // size N (interior nodes 1..N-2 used)
 };

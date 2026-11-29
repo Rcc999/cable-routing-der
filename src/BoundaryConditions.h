@@ -4,8 +4,8 @@
 
 #include <vector>
 
-// Unknowns held at prescribed values: pinned nodes, and for now every theta.
-// Later, grippers will change these values over time.
+// Unknowns held at prescribed values: pinned/clamped nodes, fixed edge angles,
+// the unused last node's theta, and kinematic gripper DOFs updated over time.
 //
 // Newton never moves a fixed unknown: its value is written into q before
 // solving, its gradient entry is set to 0, and its Hessian row and column
@@ -16,12 +16,18 @@ public:
     explicit BoundaryConditions(int numDofs);
 
     void fixDof(int dof, double value);
+    void unfixDof(int dof);
     void fixNodePosition(int node, const Vec3& position);
+    void fixEdgeTheta(int edge, double value);
 
-    // Twist is off until week 3: hold every theta at its value in q.
+    // The last node's theta belongs to no edge and must always stay fixed.
+    void fixUnusedLastTheta(int numNodes);
+
+    // Hold every theta at its value in q (e.g. for planar scenes without twist).
     void fixAllThetas(const VecX& q);
 
-    bool isFixed(int dof) const { return fixed_[dof]; }
+    bool isFixed(int dof) const { return fixed_[dof] != 0; }
+    double value(int dof) const { return values_[dof]; }
     int numFixed() const;
 
     // Write the prescribed values into q.
@@ -35,6 +41,6 @@ public:
     void maskHessian(SparseMat& hessian) const;
 
 private:
-    std::vector<char> fixed_; 
+    std::vector<char> fixed_;
     VecX values_;
 };

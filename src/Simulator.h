@@ -4,11 +4,12 @@
 #include "Rod.h"
 #include "RodEnergy.h"
 
+#include <functional>
 #include <vector>
 
 struct NewtonSettings
 {
-    int maxIterations = 30;
+    int maxIterations = 50;
     double gradientTolerance = 1e-9;  // stop when the largest force on a free unknown is below this
     double stepTolerance = 1e-12;     // or when the Newton step gets this small
     int maxLineSearchHalvings = 30;
@@ -19,15 +20,19 @@ struct StepReport
 {
     int iterations = 0;
     bool converged = false;
-    double gradientNorm = 0.0;            
-    std::vector<double> objectiveHistory; 
+    double gradientNorm = 0.0;
+    std::vector<double> objectiveHistory;
 };
 
-// Advances the rod in time with implicit Euler. Each step minimizes the objective function with Newton's method and a backtracking line search.
+// Advances the rod in time with implicit Euler. Each step updates time-varying
+// boundary conditions, minimizes the incremental potential with Newton's method
+// and a backtracking line search, and time-parallel transports reference frames.
 class Simulator
 {
 public:
-    Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions);
+    using BoundaryUpdater = std::function<void(double, BoundaryConditions&)>;
+
+    Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions, BoundaryUpdater bcUpdater = {});
     Simulator(const Simulator&) = delete;
     Simulator& operator=(const Simulator&) = delete;
 
@@ -39,12 +44,15 @@ public:
     double time() const { return time_; }
     const StepReport& lastReport() const { return report_; }
 
-    double kineticEnergy() const;        
-    double gravitationalEnergy() const;  
-    double elasticEnergy() const;        
+    double kineticEnergy() const;
+    double gravitationalEnergy() const;
+    double elasticEnergy() const;
+    double stretchEnergy() const;
+    double bendEnergy() const;
+    double twistEnergy() const;
 
-    double timeStep = 1.0 / 60.0;     
-    Vec3 gravity = Vec3(0, 0, -9.81);  
+    double timeStep = 1.0 / 60.0;
+    Vec3 gravity = Vec3(0, 0, -9.81);
     NewtonSettings newton;
 
 private:
@@ -53,9 +61,10 @@ private:
 
     double objective(const VecX& q, const VecX& qHat, const VecX& gravityForce) const;
 
-    Rod rod_;  
+    Rod rod_;
     BoundaryConditions bc_;
     RodEnergy energy_;
+    BoundaryUpdater bcUpdater_;
     double time_ = 0.0;
     StepReport report_;
 };
