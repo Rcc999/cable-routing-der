@@ -5,8 +5,9 @@
 #include <cmath>
 #include <utility>
 
-Simulator::Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions, BoundaryUpdater bcUpdater)
-    : rod_(rod), bc_(boundaryConditions), energy_(rod_), bcUpdater_(std::move(bcUpdater))
+Simulator::Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions, const ContactScene& contact,
+                     std::vector<Gripper> grippers)
+    : rod_(rod), bc_(boundaryConditions), energy_(rod_), contact_(rod_, contact), grippers_(std::move(grippers))
 {
     // The last node's theta has no associated edge and must always stay fixed.
     bc_.fixUnusedLastTheta(rod_.numNodes());
@@ -19,9 +20,9 @@ void Simulator::step()
     const VecX& M = rod_.massPerDof();
     const VecX fg = gravityForce();
 
-    // Update time-varying boundary conditions to the target time t + h.
-    if (bcUpdater_)
-        bcUpdater_(nextTime, bc_);
+    // Advance scripted grippers to the target time t + h.
+    for (const Gripper& gripper : grippers_)
+        gripper.apply(nextTime, bc_);
 
     // Prediction: where the rod goes if it just keeps its velocity.
     const VecX qPrev = rod_.q;
@@ -50,6 +51,17 @@ void Simulator::step()
             VecX energyGradient;
             SparseMat energyHessian;
             energy_.evalWithHessian(q, energy, energyGradient, energyHessian, projectHessian);
+
+            if (!contact_.empty())
+            {
+                double contactE = 0.0;
+                VecX contactG;
+                SparseMat contactH;
+                contact_.evalWithHessian(q, contactE, contactG, contactH, projectHessian);
+                energyGradient += contactG;
+                energyHessian += contactH;
+            }
+
             gOut = M.cwiseProduct(q - qHat) / (h * h) - fg + energyGradient;
             HOut = energyHessian + inertiaHessian;
         };
@@ -136,7 +148,7 @@ double Simulator::objective(const VecX& q, const VecX& qHat, const VecX& gravity
     const double h = timeStep;
     const VecX d = q - qHat;
     const double inertia = 0.5 / (h * h) * d.dot(rod_.massPerDof().cwiseProduct(d));
-    return inertia - gravityForce.dot(q) + energy_.value(q);
+    return inertia - gravityForce.dot(q) + energy_.value(q) + contact_.value(q);
 }
 
 double Simulator::kineticEnergy() const
@@ -167,4 +179,14 @@ double Simulator::bendEnergy() const
 double Simulator::twistEnergy() const
 {
     return energy_.twistValue(rod_.q);
+}
+
+double Simulator::contactEnergy() const
+{
+    return contact_.value(rod_.q);
+}
+
+double Simulator::maxPegPenetration() const
+{
+    return contact_.maxPegPenetration(rod_.q);
 }

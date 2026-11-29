@@ -1,10 +1,11 @@
 #pragma once
 
 #include "BoundaryConditions.h"
+#include "Contact.h"
+#include "Gripper.h"
 #include "Rod.h"
 #include "RodEnergy.h"
 
-#include <functional>
 #include <vector>
 
 struct NewtonSettings
@@ -24,15 +25,14 @@ struct StepReport
     std::vector<double> objectiveHistory;
 };
 
-// Advances the rod in time with implicit Euler. Each step updates time-varying
-// boundary conditions, minimizes the incremental potential with Newton's method
-// and a backtracking line search, and time-parallel transports reference frames.
+// Advances the rod in time with implicit Euler. Each step updates kinematic
+// grippers, minimizes the incremental potential with Newton's method and a
+// backtracking line search, and time-parallel transports the reference frames.
 class Simulator
 {
 public:
-    using BoundaryUpdater = std::function<void(double, BoundaryConditions&)>;
-
-    Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions, BoundaryUpdater bcUpdater = {});
+    Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions, const ContactScene& contact = ContactScene{},
+              std::vector<Gripper> grippers = {});
     Simulator(const Simulator&) = delete;
     Simulator& operator=(const Simulator&) = delete;
 
@@ -41,6 +41,8 @@ public:
     Rod& rod() { return rod_; }
     const Rod& rod() const { return rod_; }
     BoundaryConditions& boundaryConditions() { return bc_; }
+    const ContactScene& contactScene() const { return contact_.scene(); }
+    const std::vector<Gripper>& grippers() const { return grippers_; }
     double time() const { return time_; }
     const StepReport& lastReport() const { return report_; }
 
@@ -50,6 +52,8 @@ public:
     double stretchEnergy() const;
     double bendEnergy() const;
     double twistEnergy() const;
+    double contactEnergy() const;
+    double maxPegPenetration() const;
 
     double timeStep = 1.0 / 60.0;
     Vec3 gravity = Vec3(0, 0, -9.81);
@@ -64,7 +68,8 @@ private:
     Rod rod_;
     BoundaryConditions bc_;
     RodEnergy energy_;
-    BoundaryUpdater bcUpdater_;
+    ContactEnergy contact_;
+    std::vector<Gripper> grippers_;
     double time_ = 0.0;
     StepReport report_;
 };

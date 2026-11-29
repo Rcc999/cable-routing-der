@@ -1,19 +1,7 @@
 #include "Scenes.h"
 
-#include <algorithm>
 #include <cmath>
 #include <numbers>
-
-namespace
-{
-
-double smoothstep(double t)
-{
-    const double s = std::clamp(t, 0.0, 1.0);
-    return s * s * (3.0 - 2.0 * s);
-}
-
-}  // namespace
 
 std::unique_ptr<Simulator> makeHangingChain(const SceneSettings& settings)
 {
@@ -63,37 +51,101 @@ std::unique_ptr<Simulator> makeTwistBuckling(const SceneSettings& settings)
     bc.fixEdgeTheta(0, 0.0);
     bc.fixUnusedLastTheta(n);
 
-    // Right end clamp trajectory:
-    //  - Phase 1 (0 -> 1.2 s): wind up 70% of the twist at full length.
-    //  - Phase 2 (1.2 -> 3.2 s): finish twisting while bringing the clamp inward to pop into a 3D loop.
+    // Right end: kinematic gripper controlling nodes N-1, N-2 and edge N-2 angle.
     const double lEnd = rod.restEdgeLength(n - 2);
+    Gripper gripper(n - 1, n - 2, n - 2, lEnd);
+    gripper.setSmoothstep(true);
+
     const double totalTwist = 2.0 * std::numbers::pi * settings.twistTurns;
     const double xStart = settings.length;
     const double xEnd = settings.length * (1.0 - settings.slackFraction);
 
-    auto updater = [n, lEnd, totalTwist, xStart, xEnd](double t, BoundaryConditions& targetBc)
-    {
-        double x = xStart;
-        double theta = 0.0;
-        if (t <= 1.2)
-        {
-            const double s = smoothstep(t / 1.2);
-            theta = s * 0.7 * totalTwist;
-        }
-        else
-        {
-            const double s = smoothstep((t - 1.2) / 2.0);
-            x = (1.0 - s) * xStart + s * xEnd;
-            theta = (0.7 + 0.3 * s) * totalTwist;
-        }
-        targetBc.fixNodePosition(n - 1, Vec3(x, 0.0, 0.0));
-        targetBc.fixNodePosition(n - 2, Vec3(x - lEnd, 0.0, 0.0));
-        targetBc.fixEdgeTheta(n - 2, theta);
-    };
-    updater(0.0, bc);
+    // Phase 1 (0 -> 1.2 s): wind up most of the twist at full length.
+    // Phase 2 (1.2 -> 3.2 s): finish twisting while bringing the clamp inward to pop into a 3D loop.
+    gripper.addWaypoint({0.0, Vec3(xStart, 0, 0), Vec3(-1, 0, 0), 0.0});
+    gripper.addWaypoint({1.2, Vec3(xStart, 0, 0), Vec3(-1, 0, 0), 0.7 * totalTwist});
+    gripper.addWaypoint({3.2, Vec3(xEnd, 0, 0), Vec3(-1, 0, 0), totalTwist});
+    gripper.apply(0.0, bc);
 
-    auto sim = std::make_unique<Simulator>(rod, bc, updater);
+    auto sim = std::make_unique<Simulator>(rod, bc, ContactScene{}, std::vector<Gripper>{gripper});
     sim->gravity = Vec3::Zero();
+    sim->timeStep = 1.0 / 60.0;
+    return sim;
+}
+
+std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings)
+{
+    const double L = settings.length;
+    const double r = settings.material.radius;
+    const double R = settings.pegRadius;
+    const double zCable = r;
+
+    Rod rod = Rod::straight(Vec3(0, 0, zCable), Vec3(L, 0, zCable), settings.numNodes, settings.material);
+    const int n = rod.numNodes();
+
+    // Left end clamped horizontally along +x.
+    BoundaryConditions bc(rod.numDofs());
+    bc.fixNodePosition(0, rod.position(0));
+    bc.fixNodePosition(1, rod.position(1));
+    bc.fixEdgeTheta(0, 0.0);
+    bc.fixUnusedLastTheta(n);
+
+    // Fixed vertical peg sitting on the harness board z = 0, positioned just above
+    // the initial straight cable (+y side) with clean initial clearance.
+    ContactScene contact;
+    contact.board.enabled = true;
+    contact.board.z = 0.0;
+    contact.stiffness = 5e6;
+
+    Peg peg;
+    const double xPeg = 0.45 * L;
+    const double yPeg = R + r + 0.004;  // 4 mm initial clearance above the cable
+    peg.center = Vec3(xPeg, yPeg, 0.025);
+    peg.axis = Vec3::UnitZ();
+    peg.radius = R;
+    peg.halfHeight = 0.025;
+    contact.pegs.push_back(peg);
+
+    // Compute the exact circle involute trajectory for wrapping an inextensible cable
+    // of length L counter-clockwise around the peg of effective radius rEff = R + r.
+    const double rEff = R + r;
+    const double D = std::hypot(xPeg, yPeg);
+    const double lTangent = std::sqrt(std::max(1e-12, D * D - rEff * rEff));
+    const double gamma = std::atan2(yPeg, xPeg);
+    const double thetaLine = gamma - std::asin(std::clamp(rEff / D, -1.0, 1.0));
+    const double phi0 = thetaLine - 0.5 * std::numbers::pi;
+
+    auto involutePoint = [&](double alpha) -> Vec3
+    {
+        const double phi = phi0 + alpha;
+        const Vec2 normal(std::cos(phi), std::sin(phi));
+        const Vec2 tangent(-std::sin(phi), std::cos(phi));
+        const double lTail = std::max(0.02 * L, L - lTangent - rEff * alpha);
+        const Vec2 pos = Vec2(xPeg, yPeg) + rEff * normal + lTail * tangent;
+        return Vec3(pos.x(), pos.y(), zCable);
+    };
+
+    // Pinned right-end gripper: starts at the straight tip, gently makes contact at
+    // alpha = 0, then sweeps along the involute up to wrapDegrees.
+    Gripper gripper(n - 1);
+    gripper.addWaypoint({0.0, rod.position(n - 1), Vec3(-1, 0, 0), 0.0});
+    gripper.addWaypoint({0.3, involutePoint(0.0), Vec3(-1, 0, 0), 0.0});
+
+    const double maxAlpha = settings.wrapDegrees * std::numbers::pi / 180.0;
+    const int numSamples = 48;
+    const double tStart = 0.3;
+    const double tEnd = 3.3;
+    for (int k = 1; k <= numSamples; ++k)
+    {
+        const double s = static_cast<double>(k) / numSamples;
+        // Smoothstep timing so gripper accelerates and decelerates gently.
+        const double eased = s * s * (3.0 - 2.0 * s);
+        const double t = tStart + s * (tEnd - tStart);
+        gripper.addWaypoint({t, involutePoint(eased * maxAlpha), Vec3(-1, 0, 0), 0.0});
+    }
+    gripper.apply(0.0, bc);
+
+    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripper});
     sim->timeStep = 1.0 / 60.0;
     return sim;
 }
