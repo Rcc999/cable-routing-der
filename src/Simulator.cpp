@@ -1,0 +1,121 @@
+#include "Simulator.h"
+
+#include <Eigen/SparseCholesky>
+
+Simulator::Simulator(const Rod& rod, const BoundaryConditions& boundaryConditions)
+    : rod_(rod), bc_(boundaryConditions), energy_(rod_)
+{
+}
+
+void Simulator::step()
+{
+    const double h = timeStep;
+    const VecX& M = rod_.massPerDof();
+    const VecX fg = gravityForce();
+
+    // Prediction: where the rod goes if it just keeps its velocity
+    const VecX qPrev = rod_.q;
+    const VecX qHat = rod_.q + h * rod_.v;
+
+    // Start Newton from the prediction, with fixed unknowns at their values
+    VecX q = qHat;
+    bc_.apply(q);
+
+    // M / h^2 as a sparse diagonal matrix added to the energy Hessian every iteration
+    SparseMat inertiaHessian(rod_.numDofs(), rod_.numDofs());
+    inertiaHessian.setIdentity();
+    inertiaHessian.diagonal() = M / (h * h);
+
+    report_ = StepReport{};
+    double phi = objective(q, qHat, fg);
+    report_.objectiveHistory.push_back(phi);
+
+    Eigen::SimplicialLDLT<SparseMat> solver;
+
+    for (int it = 0; it < newton.maxIterations; ++it)
+    {
+        // Gradient and Hessian of Phi
+        double energy;
+        VecX energyGradient;
+        SparseMat energyHessian;
+        energy_.evalWithHessian(q, energy, energyGradient, energyHessian);
+
+        VecX g = M.cwiseProduct(q - qHat) / (h * h) - fg + energyGradient;
+        SparseMat H = energyHessian + inertiaHessian;
+
+        // Remove fixed unknowns, then check convergence
+        bc_.zeroFixed(g);
+        report_.gradientNorm = g.lpNorm<Eigen::Infinity>();
+        if (report_.gradientNorm < newton.gradientTolerance)
+        {
+            report_.converged = true;
+            break;
+        }
+        bc_.maskHessian(H);
+
+        // Newton direction: H dq = -g
+        solver.compute(H);
+        if (solver.info() != Eigen::Success)
+            break;
+        const VecX dq = solver.solve(-g);
+
+        // Line search till Phi goes down
+        double alpha = 1.0;
+        VecX qNew = q + dq;
+        double phiNew = objective(qNew, qHat, fg);
+        for (int k = 0; k < newton.maxLineSearchHalvings && phiNew > phi; ++k)
+        {
+            alpha *= 0.5;
+            qNew = q + alpha * dq;
+            phiNew = objective(qNew, qHat, fg);
+        }
+        if (phiNew > phi)
+            break; 
+
+        q = qNew;
+        phi = phiNew;
+        report_.objectiveHistory.push_back(phi);
+        report_.iterations = it + 1;
+
+        if ((alpha * dq).lpNorm<Eigen::Infinity>() < newton.stepTolerance)
+        {
+            report_.converged = true;
+            break;
+        }
+    }
+
+    rod_.v = (q - qPrev) / h;
+    rod_.q = q;
+    time_ += h;
+}
+
+VecX Simulator::gravityForce() const
+{
+    VecX fg = VecX::Zero(rod_.numDofs());
+    for (int i = 0; i < rod_.numNodes(); ++i)
+        fg.segment<3>(Rod::dofX(i)) = rod_.massPerDof()[Rod::dofX(i)] * gravity;
+    return fg;
+}
+
+double Simulator::objective(const VecX& q, const VecX& qHat, const VecX& gravityForce) const
+{
+    const double h = timeStep;
+    const VecX d = q - qHat;
+    const double inertia = 0.5 / (h * h) * d.dot(rod_.massPerDof().cwiseProduct(d));
+    return inertia - gravityForce.dot(q) + energy_.value(q);
+}
+
+double Simulator::kineticEnergy() const
+{
+    return 0.5 * rod_.v.dot(rod_.massPerDof().cwiseProduct(rod_.v));
+}
+
+double Simulator::gravitationalEnergy() const
+{
+    return -gravityForce().dot(rod_.q);
+}
+
+double Simulator::elasticEnergy() const
+{
+    return energy_.value(rod_.q);
+}
