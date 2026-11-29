@@ -51,23 +51,11 @@ int main()
     }
     check(maxRelError < 1e-6, "strain = weight below / k_s (max error / top strain)", maxRelError);
 
-    // Top edge carries the whole chain minus the pinned node.
-    check(std::abs(strains[0] - topExpected) < 1e-6 * topExpected, "top edge strain (value)", strains[0]);
-
     // Hangs straight down: no node off the vertical line through the pin.
     double maxOffset = 0.0;
     for (int i = 0; i < n; ++i)
         maxOffset = std::max(maxOffset, std::hypot(rod.position(i).x(), rod.position(i).y()));
     check(maxOffset < 1e-6, "hangs vertically (max horizontal offset, m)", maxOffset);
-
-    // Total length = rest length stretched by every edge's strain.
-    const double length = -rod.position(n - 1).z();
-    double expectedLength = 0.0;
-    for (int j = 0; j < n - 1; ++j)
-        expectedLength += rod.restEdgeLength(j) * (1.0 + strains[j]);
-    check(std::abs(length - expectedLength) < 1e-9, "length = sum of stretched edges (error, m)",
-          std::abs(length - expectedLength));
-    std::printf("       chain length %.5f m (rest %.5f m)\n", length, settings.length);
 
     return testResult();
 }

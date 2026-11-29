@@ -7,6 +7,7 @@
 #include <polyscope/curve_network.h>
 #include <polyscope/point_cloud.h>
 #include <polyscope/polyscope.h>
+#include <polyscope/surface_mesh.h>
 
 #include <imgui.h>
 
@@ -18,9 +19,12 @@
 namespace
 {
 
+const char* sceneNames[] = {"Hanging cable", "Cantilever"};
+int sceneIndex = 0;
 SceneSettings settings;
 std::unique_ptr<Simulator> sim;
 polyscope::CurveNetwork* cable = nullptr;
+polyscope::CurveNetworkEdgeScalarQuantity* strainColors = nullptr;
 bool playing = false;
 double timeStep = 1.0 / 60.0;
 
@@ -28,16 +32,36 @@ double timeStep = 1.0 / 60.0;
 void updateCable()
 {
     cable->updateNodePositions(sim->rod().positions());
-    cable->addEdgeScalarQuantity("strain", sim->rod().edgeStrains())->setEnabled(true);
+    strainColors->updateData(sim->rod().edgeStrains());
+}
+
+// Cantilever only: a thin wall block just behind the clamp, in the y-z plane at x = 0.
+// The hanging cable needs nothing: the dark sphere at the pin is enough.
+void drawSupport()
+{
+    polyscope::removeStructure("wall", false);
+    if (sceneIndex != 1)
+        return;
+
+    const double s = 0.1 * settings.length;   // half height / width
+    const double t = 0.02 * settings.length;  // thickness
+    std::vector<Vec3> v;
+    for (double x : {-t, 0.0})
+        for (double y : {-s, s})
+            for (double z : {-s, s})
+                v.push_back(Vec3(x, y, z));
+    const std::vector<std::array<size_t, 4>> faces = {
+        {0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+    polyscope::registerSurfaceMesh("wall", v, faces)->setSurfaceColor({0.55, 0.55, 0.55});
 }
 
 // (Re)build the scene with the current settings
 void resetScene()
 {
-    settings.numNodes = std::max(settings.numNodes, 2);
+    settings.numNodes = std::max(settings.numNodes, 3);
     settings.material.youngsModulus = std::max(settings.material.youngsModulus, 1.0);
 
-    sim = makeHangingChain(settings);
+    sim = (sceneIndex == 0) ? makeHangingChain(settings) : makeCantilever(settings);
     sim->timeStep = timeStep;
 
     // Register again since number of nodes may have changed.
@@ -45,37 +69,27 @@ void resetScene()
     cable = polyscope::registerCurveNetworkLine("cable", sim->rod().positions());
     cable->setRadius(3.0 * settings.material.radius, false);
     cable->setColor({0.85, 0.45, 0.15});
+    // Strain colouring: off by default, switch it on under Structures > cable.
+    strainColors = cable->addEdgeScalarQuantity("strain", sim->rod().edgeStrains());
     updateCable();
 
-    // Supports: a dark sphere on every node whose position is fixed,
-    // and a short grey bar through it to show what the cable hangs from.
+    // A dark sphere on every node whose position is fixed, plus the support.
     std::vector<Vec3> fixedNodes;
     for (int i = 0; i < sim->rod().numNodes(); ++i)
         if (sim->boundaryConditions().isFixed(Rod::dofX(i)))
             fixedNodes.push_back(sim->rod().position(i));
     polyscope::registerPointCloud("fixed nodes", fixedNodes)
-        ->setPointRadius(6.0 * settings.material.radius, false)
+        ->setPointRadius(4.0 * settings.material.radius, false)
         ->setPointColor({0.15, 0.15, 0.15});
+    drawSupport();
 
-    const double barHalf = 0.1 * settings.length;
-    std::vector<Vec3> barPoints;
-    for (const Vec3& p : fixedNodes)
-    {
-        barPoints.push_back(p - Vec3(0, barHalf, 0));
-        barPoints.push_back(p + Vec3(0, barHalf, 0));
-    }
-    std::vector<std::array<size_t, 2>> barEdges;
-    for (size_t k = 0; k < fixedNodes.size(); ++k)
-        barEdges.push_back({2 * k, 2 * k + 1});
-    polyscope::registerCurveNetwork("support", barPoints, barEdges)
-        ->setRadius(4.0 * settings.material.radius, false)
-        ->setColor({0.55, 0.55, 0.55});
-
-    // Frame the camera on the region the chain swings through.
+    // Scene extent (also places the ground plane), and a side camera looking
+    // along +y, so the motion in the x-z plane (swing, sag) is visible.
     const float L = static_cast<float>(settings.length);
     polyscope::state::boundingBox = {glm::vec3(-0.3f * L, -0.2f * L, -1.1f * L), glm::vec3(L, 0.2f * L, 0.1f * L)};
     polyscope::state::lengthScale = 2.0f * L;
-    polyscope::view::resetCameraToHomeView();
+    const glm::vec3 center(0.35f * L, 0.0f, -0.45f * L);
+    polyscope::view::lookAt(center + glm::vec3(0.0f, -2.6f * L, 0.0f), center);
 }
 
 void callback()
@@ -85,6 +99,13 @@ void callback()
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
     ImGui::Begin("Simulation", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PushItemWidth(ImGui::GetFontSize() * 8.0f);
+
+    // Scene picker: switching rebuilds the scene
+    if (ImGui::Combo("scene", &sceneIndex, sceneNames, IM_ARRAYSIZE(sceneNames)))
+    {
+        playing = false;
+        resetScene();
+    }
 
     // Controls
     if (ImGui::Button(playing ? "Pause" : "Play"))
@@ -105,7 +126,9 @@ void callback()
 
     ImGui::SeparatorText("Applied on Reset");
     ImGui::InputDouble("E [Pa]", &settings.material.youngsModulus, 0.0, 0.0, "%.2e");
-    ImGui::SliderInt("nodes", &settings.numNodes, 2, 200);
+    ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
+    if (sceneIndex == 1)
+        ImGui::Checkbox("clamp (fix node 1 too)", &settings.clamp);
 
     // Simulate
     if (playing || stepOnce)
@@ -122,7 +145,10 @@ void callback()
 
     ImGui::SeparatorText("State");
     ImGui::Text("time            %.3f s", sim->time());
-    ImGui::Text("Newton          %d iterations, %s", report.iterations, report.converged ? "converged" : "NOT converged");
+    if (sim->time() == 0.0)
+        ImGui::Text("Newton          not started");
+    else
+        ImGui::Text("Newton          %d iterations, %s", report.iterations, report.converged ? "converged" : "NOT converged");
     ImGui::Text("leftover force  %.2e N", report.gradientNorm);
     ImGui::Text("max strain      %.2e", sim->rod().edgeStrains().cwiseAbs().maxCoeff());
     ImGui::SeparatorText("Energy [J]");
