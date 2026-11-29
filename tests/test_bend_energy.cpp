@@ -1,7 +1,7 @@
 // Bending energy checks (stretch is kept at 0 by never changing edge lengths):
 //  1. a straight rod has zero energy and zero force,
 //  2. bending one node by phi = 30 deg gives exactly B / (2 l) * (2 tan(phi/2))^2,
-//  3. rotating and moving the whole bent rod does not change its energy,
+//  3. rotating and moving the whole bent rod (with its frames) does not change its energy,
 //  4. gradient and Hessian match central finite differences on a random shape.
 
 #include "Check.h"
@@ -33,7 +33,7 @@ int main()
     }
 
     // 2. Bend at node 2 by 30 deg: rotate nodes 3, 4, 5 about the z axis through node 2.
-    //    Edge lengths stay the same, so only node 2 is bent and stretch stays 0.
+    //    Edge lengths stay the same, and the bend is planar so twist stays 0.
     const double phi = 30.0 * std::numbers::pi / 180.0;
     VecX qBent = rod.q;
     {
@@ -49,21 +49,24 @@ int main()
               std::abs(E - expected) / expected);
     }
 
-    // 3. Rigid motion of the bent rod: rotate about an arbitrary axis, then translate.
+    // 3. Rigid motion of the bent rod (positions + reference frames): rotate about an arbitrary axis, then translate.
     {
         const Mat3 R = Eigen::AngleAxisd(1.1, Vec3(1, 2, 3).normalized()).toRotationMatrix();
         const Vec3 shift(0.3, -0.7, 1.2);
-        VecX qMoved = qBent;
-        for (int i = 0; i < numNodes; ++i)
-            qMoved.segment<3>(Rod::dofX(i)) = R * qBent.segment<3>(Rod::dofX(i)) + shift;
+
+        Rod rodMoved = rod;
+        rodMoved.q = qBent;
+        rodMoved.updateFrames();
+        rodMoved.applyRigidMotion(R, shift);
+        const RodEnergy movedEnergy(rodMoved);
 
         const double before = energy.value(qBent);
-        const double after = energy.value(qMoved);
+        const double after = movedEnergy.value(rodMoved.q);
         check(std::abs(after - before) < 1e-9 * before, "rigid motion: energy unchanged (rel. change)",
               std::abs(after - before) / before);
     }
 
-    // 4. Finite differences on a random shape (every node bent, every edge stretched)
+    // 4. Finite differences on a random shape (every node bent, every edge stretched and twisted)
     {
         std::mt19937 rng(7);
         std::uniform_real_distribution<double> noise(-0.2 * l, 0.2 * l);

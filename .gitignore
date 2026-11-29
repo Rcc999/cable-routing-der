@@ -20,3 +20,4 @@ output/
 *.mp4
 *.obj
 *.ply
+screenshot_*.png
