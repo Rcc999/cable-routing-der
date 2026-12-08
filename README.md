@@ -53,17 +53,37 @@ Planned modules in `src/` (added as we go):
 | `Rod.h/.cpp` | state q, v; rest lengths, rest curvature; reference frames |
 | `Frames.h` | parallel transport, reference twist, material frames (templated for TinyAD) |
 | `RodEnergy.h/.cpp` | TinyAD elements: stretch, bend + twist |
-| `Contact.h/.cpp` | peg and clip distance functions, penalty, lagged friction |
+| `Contact.h/.cpp` | peg and clip distance functions, penalty, lagged friction, collision-free step length |
 | `Gripper.h/.cpp` | scripted waypoints, fixed dofs, gradient/Hessian masking |
 | `Plasticity.h` | yield rule on rest curvature |
 | `Simulator.h/.cpp` | `step()`: predict, Newton with line search, update |
+| `TautRoute.h/.cpp` | shortest path around posts; the harness grippers follow it |
+| `ShapeMetrics.h` | how much of its routed shape a cable keeps |
 | `Scenes.cpp` | cantilever, twist buckling, single peg, harness board |
+| `HarnessView.h` | viewer part of the harness board: three materials side by side |
 
 Any `.cpp` in `src/` other than `main.cpp` is compiled into `cable_core`; any `.cpp` in
 `tests/` becomes its own test. Re-running CMake is not needed after adding files.
 
 **State layout:** each node has 4 unknowns `(x, y, z, θ)`; `θ_i` is the angle of edge `i`
 (from node `i` to `i+1`). The last node's `θ` is unused and fixed.
+
+## Harness board
+
+The viewer opens on this scene; press **Play**. The same job runs on three boards, one per
+material. Phases (`kHarnessTimeline` in `Scenes.h`):
+
+| Until | What happens |
+|---|---|
+| 5.0 s | the tip gripper threads the cable around four pegs on alternating sides; the tail gripper follows and docks at the clamp |
+| 6.2 s | the tip is lifted over the clip wall and pressed down into the U-clip |
+| 7.3 s | hold, then the tip gripper opens |
+| 8.8 s | pegs and clip alone hold the cable, then they retract into the board |
+| 11.0 s | the cable relaxes; the thin black line is the routed shape |
+
+The elastic cable straightens, the semi-plastic one keeps about half of its bend, the plastic
+one nearly all. `test_harness_board` checks this, together with convergence, penetration
+(< 5 % of the cable radius for pegs and clip) and that the cable stays in the clip.
 
 ## Milestones
 

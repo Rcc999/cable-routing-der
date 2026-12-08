@@ -3,6 +3,7 @@
 // simulation step, so with h = 1/60 s the simulation runs in real time.
 
 #include "Frames.h"
+#include "HarnessView.h"
 #include "Scenes.h"
 
 #include <polyscope/curve_network.h>
@@ -23,11 +24,14 @@
 namespace
 {
 
-const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing"};
+const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing",
+                            "Harness board"};
 const char* plasticityNames[] = {"Elastic", "Semi-plastic", "Plastic"};
-int sceneIndex = 0;
+constexpr int kHarnessScene = 4;
+int sceneIndex = kHarnessScene;
 SceneSettings settings;
-std::unique_ptr<Simulator> sim;
+std::unique_ptr<Simulator> sim;  // every scene but the harness board, which has its own view
+HarnessView harness;
 polyscope::CurveNetwork* cable = nullptr;
 polyscope::CurveNetworkEdgeScalarQuantity* strainColors = nullptr;
 polyscope::CurveNetworkNodeScalarQuantity* twistColors = nullptr;
@@ -183,6 +187,14 @@ void drawFixtures()
 // (Re)build the scene with the current settings.
 void resetScene()
 {
+    polyscope::removeAllStructures();
+    gripperCloud = nullptr;
+    if (sceneIndex == kHarnessScene)
+    {
+        harness.build(timeStep);
+        return;
+    }
+
     settings.numNodes = std::max(settings.numNodes, 3);
     settings.material.youngsModulus = std::max(settings.material.youngsModulus, 1.0);
 
@@ -293,9 +305,31 @@ void callback()
     const double hMin = 1e-4, hMax = 1.0;
     if (ImGui::SliderScalar("h [s]", ImGuiDataType_Double, &timeStep, &hMin, &hMax, "%.4f",
                             ImGuiSliderFlags_Logarithmic))
-        sim->timeStep = timeStep;
+    {
+        if (sceneIndex == kHarnessScene)
+            harness.setTimeStep(timeStep);
+        else
+            sim->timeStep = timeStep;
+    }
 
     ImGui::SeparatorText("Applied on Reset");
+    if (sceneIndex == kHarnessScene)
+    {
+        harness.settingsPanel();
+        if (playing || stepOnce)
+            harness.step();
+        if (harness.finished())
+            playing = false;
+        harness.statePanel();
+
+        // This panel is wider than the others: keep it on the screen.
+        const float overflow = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - (io.DisplaySize.x - 10.0f);
+        if (overflow > 0.0f)
+            ImGui::SetWindowPos(ImVec2(ImGui::GetWindowPos().x - overflow, ImGui::GetWindowPos().y));
+        ImGui::PopItemWidth();
+        ImGui::End();
+        return;
+    }
     ImGui::InputDouble("E [Pa]", &settings.material.youngsModulus, 0.0, 0.0, "%.2e");
     ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
     if (sceneIndex == 1)
