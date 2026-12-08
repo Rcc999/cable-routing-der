@@ -56,6 +56,9 @@ public:
     double contactEnergy() const;
     double frictionEnergy() const;
     double maxPegPenetration() const;
+    double maxClipPenetration() const;
+    double clipSeatedFraction(int clip) const;
+    bool fixturesActive() const { return contact_.fixturesActive(); }
     int activeFrictionContacts() const;
 
     double timeStep = 1.0 / 60.0;

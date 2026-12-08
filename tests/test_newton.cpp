@@ -1,6 +1,6 @@
 // Newton checks on the swinging chain (10 s at h = 1/60 s):
 //  1. every step converges,
-//  2. Phi never goes up inside a step (the line search works),
+//  2. Phi never goes up inside a step, beyond rounding error (the line search works),
 //  3. the pinned node never moves.
 
 #include "Check.h"
@@ -26,7 +26,7 @@ int main()
         notConverged += !report.converged;
         maxIterations = std::max(maxIterations, report.iterations);
         for (size_t k = 1; k < report.objectiveHistory.size(); ++k)
-            phiIncreases += report.objectiveHistory[k] > report.objectiveHistory[k - 1];
+            phiIncreases += report.objectiveHistory[k] > report.objectiveHistory[k - 1] + 1e-14;
         pinDrift = std::max(pinDrift, sim->rod().position(0).norm());
     }
 

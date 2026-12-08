@@ -2,6 +2,7 @@
 
 #include <Eigen/SparseCholesky>
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -24,6 +25,8 @@ void Simulator::step()
     for (const Gripper& gripper : grippers_)
         gripper.apply(nextTime, bc_);
 
+    contact_.setTime(nextTime);
+
     // Snapshot active contacts at start of step for lagged Coulomb friction.
     contact_.updateFrictionState(rod_.q, h);
 
@@ -32,8 +35,16 @@ void Simulator::step()
     const VecX qHat = rod_.q + h * rod_.v;
 
     // Start Newton from the prediction, with fixed unknowns at their prescribed values.
+    // A fast cable could already be behind a peg or clip wall there, where the penalty would
+    // push it out the wrong side, so stop the free unknowns before the first collision.
     VecX q = qHat;
     bc_.apply(q);
+    const double alphaStart = contact_.collisionFreeStep(qPrev, q - qPrev);
+    if (alphaStart < 1.0)
+    {
+        q = qPrev + alphaStart * (q - qPrev);
+        bc_.apply(q);
+    }
 
     // M / h^2 as a sparse diagonal matrix added to the energy Hessian every iteration.
     SparseMat inertiaHessian(rod_.numDofs(), rod_.numDofs());
@@ -117,17 +128,25 @@ void Simulator::step()
                 break;
         }
 
-        // Backtracking line search until Phi decreases and is finite.
-        double alpha = 1.0;
-        VecX qNew = q + dq;
+        // Backtracking line search until Phi decreases and is finite, starting from the
+        // longest step that does not cross a peg or clip wall.
+        double alpha = contact_.collisionFreeStep(q, dq);
+        VecX qNew = q + alpha * dq;
         double phiNew = objective(qNew, qHat, fg);
-        for (int k = 0; k < newton.maxLineSearchHalvings && (!std::isfinite(phiNew) || phiNew > phi); ++k)
+
+        // Close to the minimum the expected decrease drops below the rounding error of Phi, and
+        // comparing values would reject good steps at random. Trust the Newton step there; the
+        // gradient test above still decides when the solve is done.
+        const double roundoff = 1e-12 * std::max(std::abs(phi), 1e-3);
+        const double allowed = (-g.dot(dq) < roundoff) ? phi + roundoff : phi;
+
+        for (int k = 0; k < newton.maxLineSearchHalvings && !(phiNew <= allowed); ++k)
         {
             alpha *= 0.5;
             qNew = q + alpha * dq;
             phiNew = objective(qNew, qHat, fg);
         }
-        if (!std::isfinite(phiNew) || phiNew > phi)
+        if (!(phiNew <= allowed))
             break;
 
         q = qNew;
@@ -135,7 +154,8 @@ void Simulator::step()
         report_.objectiveHistory.push_back(phi);
         report_.iterations = it + 1;
 
-        if ((alpha * dq).lpNorm<Eigen::Infinity>() < newton.stepTolerance)
+        // Judge the full Newton step: a step cut short by a collision is not convergence.
+        if (dq.lpNorm<Eigen::Infinity>() < newton.stepTolerance)
         {
             report_.converged = true;
             break;
@@ -208,6 +228,16 @@ double Simulator::frictionEnergy() const
 double Simulator::maxPegPenetration() const
 {
     return contact_.maxPegPenetration(rod_.q);
+}
+
+double Simulator::maxClipPenetration() const
+{
+    return contact_.maxClipPenetration(rod_.q);
+}
+
+double Simulator::clipSeatedFraction(int clip) const
+{
+    return contact_.clipSeatedFraction(rod_.q, clip);
 }
 
 int Simulator::activeFrictionContacts() const
