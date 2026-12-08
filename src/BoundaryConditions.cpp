@@ -26,9 +26,20 @@ void BoundaryConditions::fixNodePosition(int node, const Vec3& position)
         fixDof(Rod::dofX(node) + k, position[k]);
 }
 
+void BoundaryConditions::unfixNodePosition(int node)
+{
+    for (int k = 0; k < 3; ++k)
+        unfixDof(Rod::dofX(node) + k);
+}
+
 void BoundaryConditions::fixEdgeTheta(int edge, double value)
 {
     fixDof(Rod::dofTheta(edge), value);
+}
+
+void BoundaryConditions::unfixEdgeTheta(int edge)
+{
+    unfixDof(Rod::dofTheta(edge));
 }
 
 void BoundaryConditions::fixUnusedLastTheta(int numNodes)

@@ -4,7 +4,11 @@
 
 #include <TinyAD/ScalarFunction.hh>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 // Rigid cylindrical peg (analytic obstacle).
@@ -23,13 +27,53 @@ struct BoardPlane
     double z = 0.0;
 };
 
+// Rigid U-shaped clip: a floor and two side walls, open opposite the floor.
+//
+// Each of the three is a flat rectangular plate thickened by `wallRadius`, so all outer
+// edges are rounded and the distance to it is smooth everywhere the cable can be.
+// Local axes: forward (along the channel), side (across it), openDir (out of the opening).
+struct UClip
+{
+    Vec3 center = Vec3::Zero();    // middle of the channel floor (the surface the cable lies on)
+    Vec3 forward = Vec3::UnitX();  // channel direction
+    Vec3 openDir = Vec3::UnitZ();  // direction of the opening
+    double halfLength = 0.012;     // half-length of the channel, without the rounded ends [m]
+    double innerWidth = 0.003;     // clear gap between the walls [m]
+    double wallHeight = 0.006;     // straight part of the walls above the floor [m]
+    double wallRadius = 0.0015;    // half the plate thickness [m]
+    bool retracts = true;          // disappears at ContactScene::fixtureRetractTime
+
+    Vec3 sideDir() const { return openDir.cross(forward).normalized(); }
+};
+
 struct ContactScene
 {
     std::vector<Peg> pegs;
+    std::vector<UClip> clips;
     BoardPlane board;
-    double stiffness = 5e6;  // penalty stiffness per unit cable length [N / m^2]
+    double stiffness = 5e6;      // penalty stiffness per unit cable length [N / m^2]
+    double pegFriction = 0.0;    // Coulomb friction coefficient mu against pegs
+    double clipFriction = 0.0;   // Coulomb friction coefficient mu against U-clips
+    double boardFriction = 0.0;  // Coulomb friction coefficient mu against board
+    double frictionEpsV = 1e-3;  // velocity regularization threshold [m/s]
 
-    bool empty() const { return pegs.empty() && !board.enabled; }
+    // Pegs and clips (unless marked otherwise) retract into the board at this time, leaving the
+    // cable lying free on it.
+    double fixtureRetractTime = std::numeric_limits<double>::infinity();
+
+    bool empty() const { return pegs.empty() && clips.empty() && !board.enabled; }
+    bool hasFriction() const { return pegFriction > 0.0 || clipFriction > 0.0 || boardFriction > 0.0; }
+};
+
+// Lagged contact snapshot frozen at the start of a time step for regularized Coulomb friction.
+struct FrictionContact
+{
+    int nodeA = 0;
+    int nodeB = -1;               // -1 for single-node contact (board); >= 0 for segment [nodeA, nodeB]
+    double t = 0.0;               // interpolation weight on nodeB: p(q) = (1 - t) * xA + t * xB
+    Vec3 pRef = Vec3::Zero();     // contact point at start of step
+    Vec3 normal = Vec3::UnitZ();  // unit outward contact normal
+    double muLambda = 0.0;        // mu * lagged normal force [N]
 };
 
 namespace contact
@@ -39,6 +83,16 @@ template <typename T>
 Eigen::Vector3<T> toVec3(const Vec3& v)
 {
     return Eigen::Vector3<T>(T(v.x()), T(v.y()), T(v.z()));
+}
+
+// Drop the derivatives of an autodiff scalar.
+template <typename T>
+double passive(const T& x)
+{
+    if constexpr (std::is_same_v<T, double>)
+        return x;
+    else
+        return TinyAD::to_passive(x);
 }
 
 // Shortest distance from cable segment [a, b] to the infinite axis of `peg`.
@@ -77,10 +131,13 @@ template <typename T>
 T segmentPegPenalty(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, const Peg& peg, double cableRadius,
                     double edgeLength, double stiffness)
 {
-    const T dist = segmentPegDistance<T>(a, b, peg);
-    const T pen = T(peg.radius + cableRadius) - dist;
-    if (pen <= 0.0)
+    // Cheap check without derivatives first: almost all edges are far from the peg.
+    const Vec3 aVal(passive(a.x()), passive(a.y()), passive(a.z()));
+    const Vec3 bVal(passive(b.x()), passive(b.y()), passive(b.z()));
+    if (segmentPegDistance<double>(aVal, bVal, peg) >= peg.radius + cableRadius)
         return T(0.0);
+
+    const T pen = T(peg.radius + cableRadius) - segmentPegDistance<T>(a, b, peg);
     return T(0.5 * stiffness * edgeLength) * pen * pen;
 }
 
@@ -94,10 +151,108 @@ T nodeBoardPenalty(const Eigen::Vector3<T>& x, double boardZ, double cableRadius
     return T(0.5 * stiffness * nodeLength) * pen * pen;
 }
 
+// Mid-surface of one clip plate in clip coordinates (forward, side, openDir), measured from
+// UClip::center. An axis-aligned box that is flat (half extent 0) along the plate normal.
+struct Plate
+{
+    Vec3 center = Vec3::Zero();
+    Vec3 half = Vec3::Zero();
+};
+
+// Everything contact needs to know about a clip, computed once from a UClip.
+// Penalty, friction, penetration and collision checks all use this one description.
+struct ClipGeometry
+{
+    explicit ClipGeometry(const UClip& clip);
+
+    Vec3 toLocal(const Vec3& p) const { return axes * (p - center); }
+
+    Vec3 center;
+    Mat3 axes;                    // rows: forward, side, openDir
+    std::array<Plate, 3> plates;  // floor, wall on -side, wall on +side
+    double wallRadius;
+    double boundingRadius;  // sphere around `center` enclosing the solid clip
+    bool retracts;
+};
+
+// Vector from the closest point of the plate's mid-surface to x (both in clip coordinates).
+template <typename T>
+Eigen::Vector3<T> plateOffset(const Eigen::Vector3<T>& x, const Plate& plate)
+{
+    Eigen::Vector3<T> d;
+    for (int c = 0; c < 3; ++c)
+    {
+        const double lo = plate.center[c] - plate.half[c];
+        const double hi = plate.center[c] + plate.half[c];
+        if (x[c] < lo)
+            d[c] = x[c] - T(lo);
+        else if (x[c] > hi)
+            d[c] = x[c] - T(hi);
+        else
+            d[c] = T(0.0);
+    }
+    return d;
+}
+
+// Contact samples per edge against clips. A cable crossing a rounded clip edge between two
+// samples goes unnoticed by about spacing^2 / (8 * contact radius), so a spacing of half a
+// cable radius keeps that error below 2 % of the radius.
+inline int numClipSamples(double edgeLength, double cableRadius)
+{
+    return std::max(2, static_cast<int>(std::ceil(edgeLength / (0.5 * cableRadius))));
+}
+
+// True if segment [a, b], thickened by the cable radius, might touch the clip.
+inline bool nearClip(const Vec3& a, const Vec3& b, const ClipGeometry& clip, double cableRadius)
+{
+    const double reach = clip.boundingRadius + cableRadius + 0.5 * (b - a).norm();
+    return (0.5 * (a + b) - clip.center).squaredNorm() < reach * reach;
+}
+
+// Quadratic contact penalty of segment [a, b] against a clip, sampled along the edge
+// (midpoint rule). Sampling rather than the single closest point keeps the force smooth
+// when the cable lies flat along a wall or the floor, its usual position in a clip.
+template <typename T>
+T segmentClipPenalty(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, const ClipGeometry& clip,
+                     double cableRadius, double edgeLength, double stiffness)
+{
+    using std::sqrt;
+    const Vec3 aVal(passive(a.x()), passive(a.y()), passive(a.z()));
+    const Vec3 bVal(passive(b.x()), passive(b.y()), passive(b.z()));
+    if (!nearClip(aVal, bVal, clip, cableRadius))
+        return T(0.0);
+
+    const double contactRadius = clip.wallRadius + cableRadius;
+    const int n = numClipSamples(edgeLength, cableRadius);
+    const double weight = 0.5 * stiffness * edgeLength / n;
+
+    T energy(0.0);
+    for (int k = 0; k < n; ++k)
+    {
+        const double s = (k + 0.5) / n;
+        const Vec3 local = clip.toLocal((1.0 - s) * aVal + s * bVal);
+        for (const Plate& plate : clip.plates)
+        {
+            // Cheap check without derivatives first: almost all samples are not touching.
+            if (plateOffset<double>(local, plate).squaredNorm() >= contactRadius * contactRadius)
+                continue;
+            const Eigen::Vector3<T> p = T(1.0 - s) * a + T(s) * b - toVec3<T>(clip.center);
+            const Eigen::Vector3<T> x = clip.axes.cast<T>() * p;
+            const T dist = sqrt(plateOffset<T>(x, plate).squaredNorm() + T(1e-24));
+            const T pen = T(contactRadius) - dist;
+            energy += T(weight) * pen * pen;
+        }
+    }
+    return energy;
+}
+
+// Exact distance from segment [a, b] (clip coordinates) to the mid-surface of a plate.
+double segmentPlateDistance(const Vec3& a, const Vec3& b, const Plate& plate);
+
 }  // namespace contact
 
-// Total contact penalty energy for a rod against all pegs and optional board plane.
-// Differentiated with TinyAD so contact gradients and Hessians are exact.
+// Total contact penalty energy + lagged regularized Coulomb friction for a rod
+// against all pegs, U-clips and the optional board plane.
 class ContactEnergy
 {
 public:
@@ -113,11 +268,42 @@ public:
     void evalWithHessian(const VecX& q, double& energy, VecX& gradient, SparseMat& hessian,
                          bool projectHessian = true) const;
 
+    // Pegs and retracting clips only act before scene().fixtureRetractTime.
+    void setTime(double time) { fixturesActive_ = time < scene_.fixtureRetractTime; }
+    bool fixturesActive() const { return fixturesActive_; }
+
+    // Largest alpha in [0, 1] such that moving from q to q + alpha * dq never brings the
+    // centerline into a solid peg or clip wall. However fast the cable moves, it can then only
+    // get past one by going around it.
+    double collisionFreeStep(const VecX& q, const VecX& dq) const;
+
+    // Snapshot active contacts at q (start of step) to build the lagged Coulomb friction potential.
+    void updateFrictionState(const VecX& q, double dt);
+
+    bool hasActiveFriction() const { return !frictionContacts_.empty(); }
+    int numActiveFrictionContacts() const { return static_cast<int>(frictionContacts_.size()); }
+
+    double frictionValue(const VecX& q) const;
+    void evalFrictionWithGradient(const VecX& q, double& energy, VecX& gradient) const;
+    void evalFrictionWithHessian(const VecX& q, double& energy, VecX& gradient, SparseMat& hessian) const;
+
     // Maximum penetration across all edges and pegs in meters (>= 0).
     double maxPegPenetration(const VecX& q) const;
+
+    // Maximum penetration into any U-clip in meters (>= 0). Uses the exact segment distance,
+    // not the penalty samples, so it also sees contact the samples would miss.
+    double maxClipPenetration(const VecX& q) const;
+
+    // Fraction (0 to 1) of the clip's channel length that has cable lying inside it.
+    double clipSeatedFraction(const VecX& q, int clip) const;
 
 private:
     const Rod& rod_;
     ContactScene scene_;
+    std::vector<contact::ClipGeometry> clipGeometry_;
+    bool fixturesActive_ = true;
+    bool isActive(const contact::ClipGeometry& clip) const { return fixturesActive_ || !clip.retracts; }
     TinyAD::ScalarFunction<kDofsPerNode, double, Eigen::Index> function_;
+    std::vector<FrictionContact> frictionContacts_;
+    double frictionEpsU_ = 1e-6;
 };

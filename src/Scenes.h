@@ -13,8 +13,15 @@ struct SceneSettings
     bool clamp = true;         // cantilever: also fix node 1 (clamp). false = only node 0 (pin)
     double twistTurns = 3.5;   // twist buckling: total turns applied at the right clamp
     double slackFraction = 0.15;  // twist buckling: axial shortening fraction to trigger loop
-    double pegRadius = 0.02;   // single-peg routing: peg radius [m]
-    double wrapDegrees = 210.0;  // single-peg routing: gripper wrap angle around peg [deg]
+    double pegRadius = 0.02;      // single-peg routing: peg radius [m]
+    double wrapDegrees = 210.0;   // single-peg routing: gripper wrap angle around peg [deg]
+    double pegFriction = 0.25;    // Coulomb friction mu against pegs
+    double clipFriction = 0.25;   // Coulomb friction mu against U-clips
+    double boardFriction = 0.10;  // Coulomb friction mu against board
+    PlasticityPreset plasticityPreset = PlasticityPreset::Elastic;
+    double semiPlasticYield = 12.0;  // curvature beyond which the semi-plastic cable yields [1/m]
+    bool retractFixtures = true;     // harness board: pegs and clip sink into the board at the end
+    bool releaseAfterWrap = false;  // single-peg routing: release gripper after hold to inspect spring-back
 };
 
 // Hanging chain: a straight rod along +x from the origin, node 0 pinned there,
@@ -33,3 +40,25 @@ std::unique_ptr<Simulator> makeTwistBuckling(const SceneSettings& settings);
 // Single-peg routing: a cable resting on a harness board with one fixed peg.
 // The left end is clamped; a scripted gripper wraps the right end around the peg.
 std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings);
+
+// Harness board: the cable is threaded in a slalom around four pegs, pressed into a U-clip and
+// let go. The cable comes out of a fixed feed guide. Two scripted grippers do the work: one
+// leads the tip through the pegs, the other holds the tail and feeds just enough cable through
+// the guide (clip 1; the U-clip is clip 0). At the end the pegs and the clip retract, which shows how much of the
+// routed shape each material keeps.
+std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
+
+// Cable and friction the harness scene is tuned for: a 5 mm thick, flexible cable.
+SceneSettings harnessSettings();
+
+// When each phase of the harness scene ends [s].
+struct HarnessTimeline
+{
+    double routed = 5.0;      // tip past the last peg and beside the clip, tail at the clamp
+    double pressed = 6.2;     // cable lifted over the clip wall and pushed down into the clip
+    double released = 7.3;    // the grippers hold the cable until here, then the tip gripper opens
+    double retracting = 8.4;  // pegs and clip hold the cable, then start to sink into the board
+    double retracted = 8.8;   // their tops are level with the board: the cable is free
+    double end = 11.0;        // the cable has come to rest
+};
+inline constexpr HarnessTimeline kHarnessTimeline;

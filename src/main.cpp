@@ -3,6 +3,7 @@
 // simulation step, so with h = 1/60 s the simulation runs in real time.
 
 #include "Frames.h"
+#include "HarnessView.h"
 #include "Scenes.h"
 
 #include <polyscope/curve_network.h>
@@ -23,13 +24,18 @@
 namespace
 {
 
-const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing"};
-int sceneIndex = 0;
+const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing",
+                            "Harness board"};
+const char* plasticityNames[] = {"Elastic", "Semi-plastic", "Plastic"};
+constexpr int kHarnessScene = 4;
+int sceneIndex = kHarnessScene;
 SceneSettings settings;
-std::unique_ptr<Simulator> sim;
+std::unique_ptr<Simulator> sim;  // every scene but the harness board, which has its own view
+HarnessView harness;
 polyscope::CurveNetwork* cable = nullptr;
 polyscope::CurveNetworkEdgeScalarQuantity* strainColors = nullptr;
 polyscope::CurveNetworkNodeScalarQuantity* twistColors = nullptr;
+polyscope::CurveNetworkNodeScalarQuantity* restCurvColors = nullptr;
 polyscope::CurveNetworkEdgeVectorQuantity* frameVectors = nullptr;
 polyscope::PointCloud* gripperCloud = nullptr;
 bool playing = false;
@@ -89,14 +95,21 @@ void updateCable()
     cable->updateNodePositions(sim->rod().positions());
     strainColors->updateData(sim->rod().edgeStrains());
     twistColors->updateData(sim->rod().nodeTwists());
+    restCurvColors->updateData(sim->rod().restCurvatureMagnitudes());
     frameVectors->updateData(sim->rod().materialDirectors());
 
     if (gripperCloud && !sim->grippers().empty())
     {
         std::vector<Vec3> gripperPos;
+        bool anyActive = false;
         for (const Gripper& g : sim->grippers())
+        {
+            if (g.isActive(sim->time()))
+                anyActive = true;
             gripperPos.push_back(sim->rod().position(g.node()));
+        }
         gripperCloud->updatePointPositions(gripperPos);
+        gripperCloud->setPointColor(anyActive ? glm::vec3(0.15f, 0.55f, 0.85f) : glm::vec3(0.65f, 0.65f, 0.65f));
     }
 }
 
@@ -174,6 +187,14 @@ void drawFixtures()
 // (Re)build the scene with the current settings.
 void resetScene()
 {
+    polyscope::removeAllStructures();
+    gripperCloud = nullptr;
+    if (sceneIndex == kHarnessScene)
+    {
+        harness.build(timeStep);
+        return;
+    }
+
     settings.numNodes = std::max(settings.numNodes, 3);
     settings.material.youngsModulus = std::max(settings.material.youngsModulus, 1.0);
 
@@ -203,6 +224,7 @@ void resetScene()
     // Optional quantities under Structures > cable.
     strainColors = cable->addEdgeScalarQuantity("strain", sim->rod().edgeStrains());
     twistColors = cable->addNodeScalarQuantity("twist [rad]", sim->rod().nodeTwists());
+    restCurvColors = cable->addNodeScalarQuantity("rest curvature [1/m]", sim->rod().restCurvatureMagnitudes());
     frameVectors = cable->addEdgeVectorQuantity("material frame m1", sim->rod().materialDirectors());
     frameVectors->setVectorLengthScale(0.015, false);
     if (sceneIndex == 2)
@@ -283,9 +305,31 @@ void callback()
     const double hMin = 1e-4, hMax = 1.0;
     if (ImGui::SliderScalar("h [s]", ImGuiDataType_Double, &timeStep, &hMin, &hMax, "%.4f",
                             ImGuiSliderFlags_Logarithmic))
-        sim->timeStep = timeStep;
+    {
+        if (sceneIndex == kHarnessScene)
+            harness.setTimeStep(timeStep);
+        else
+            sim->timeStep = timeStep;
+    }
 
     ImGui::SeparatorText("Applied on Reset");
+    if (sceneIndex == kHarnessScene)
+    {
+        harness.settingsPanel();
+        if (playing || stepOnce)
+            harness.step();
+        if (harness.finished())
+            playing = false;
+        harness.statePanel();
+
+        // This panel is wider than the others: keep it on the screen.
+        const float overflow = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - (io.DisplaySize.x - 10.0f);
+        if (overflow > 0.0f)
+            ImGui::SetWindowPos(ImVec2(ImGui::GetWindowPos().x - overflow, ImGui::GetWindowPos().y));
+        ImGui::PopItemWidth();
+        ImGui::End();
+        return;
+    }
     ImGui::InputDouble("E [Pa]", &settings.material.youngsModulus, 0.0, 0.0, "%.2e");
     ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
     if (sceneIndex == 1)
@@ -301,6 +345,13 @@ void callback()
     {
         const double wMin = 60.0, wMax = 270.0;
         ImGui::SliderScalar("wrap [deg]", ImGuiDataType_Double, &settings.wrapDegrees, &wMin, &wMax, "%.0f");
+        const double muMin = 0.0, muMax = 1.0;
+        ImGui::SliderScalar("peg mu", ImGuiDataType_Double, &settings.pegFriction, &muMin, &muMax, "%.2f");
+        ImGui::SliderScalar("board mu", ImGuiDataType_Double, &settings.boardFriction, &muMin, &muMax, "%.2f");
+        int presetIdx = static_cast<int>(settings.plasticityPreset);
+        if (ImGui::Combo("plasticity", &presetIdx, plasticityNames, IM_ARRAYSIZE(plasticityNames)))
+            settings.plasticityPreset = static_cast<PlasticityPreset>(presetIdx);
+        ImGui::Checkbox("release after wrap", &settings.releaseAfterWrap);
     }
 
     if (playing || stepOnce)
@@ -316,6 +367,7 @@ void callback()
     const double bend = sim->bendEnergy();
     const double twist = sim->twistEnergy();
     const double contact = sim->contactEnergy();
+    const double friction = sim->frictionEnergy();
 
     ImGui::SeparatorText("State");
     ImGui::Text("time            %.3f s", sim->time());
@@ -330,6 +382,10 @@ void callback()
         const double penRatio = 100.0 * sim->maxPegPenetration() / sim->rod().material().radius;
         ImGui::Text("peg pen         %.2f %% of r", penRatio);
     }
+    if (sim->contactScene().hasFriction())
+        ImGui::Text("fric contacts   %d", sim->activeFrictionContacts());
+    if (sim->plasticity.enabled)
+        ImGui::Text("max kappa_bar   %.1f 1/m", sim->rod().restCurvatureMagnitudes().maxCoeff());
 
     ImGui::SeparatorText("Energy [J]");
     ImGui::Text("kinetic         %+.3e", kinetic);
@@ -339,6 +395,8 @@ void callback()
     ImGui::Text("twist           %+.3e", twist);
     if (!sim->contactScene().empty())
         ImGui::Text("contact         %+.3e", contact);
+    if (sim->contactScene().hasFriction())
+        ImGui::Text("friction work   %+.3e", friction);
     ImGui::Text("total           %+.3e", kinetic + gravity + stretch + bend + twist + contact);
 
     ImGui::PopItemWidth();

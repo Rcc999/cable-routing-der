@@ -46,6 +46,7 @@ Rod::Rod(const MatX3& restPositions, const Material& material)
         refDirectors_.row(e) = uCurr.transpose();
     }
     refTwists_ = VecX::Zero(n);
+    restCurvatures_ = MatX2::Zero(n, 2);
 
     nodeLengths_ = VecX::Zero(n);
     for (int e = 0; e < n - 1; ++e)
@@ -130,6 +131,47 @@ VecX Rod::nodeTwists() const
         twists[i] = theta(i) - theta(i - 1) + mRef;
     }
     return twists;
+}
+
+Vec2 Rod::materialCurvature(int node) const
+{
+    if (node <= 0 || node >= numNodes() - 1)
+        return Vec2::Zero();
+
+    const Vec3 t0 = (position(node) - position(node - 1)).normalized();
+    const Vec3 t1 = (position(node + 1) - position(node)).normalized();
+    const double denom = 1.0 + t0.dot(t1);
+    if (denom <= 1e-12)
+        return Vec2::Zero();
+    const Vec3 kb = 2.0 * t0.cross(t1) / denom;
+
+    auto edgeMaterialFrame = [&](int edge, const Vec3& tCurr, Vec3& m1, Vec3& m2)
+    {
+        const Vec3 tOld = refTangent(edge);
+        const Vec3 uOld = refDirector(edge);
+        Vec3 uCurr = (1.0 + tOld.dot(tCurr) > 1e-12)
+                         ? frames::parallelTransport<double>(uOld, tOld, tCurr)
+                         : frames::initialDirector(tCurr);
+        uCurr = (uCurr - uCurr.dot(tCurr) * tCurr).normalized();
+        m1 = frames::materialDirector<double>(uCurr, tCurr, theta(edge));
+        m2 = tCurr.cross(m1);
+    };
+
+    Vec3 m1_0, m2_0, m1_1, m2_1;
+    edgeMaterialFrame(node - 1, t0, m1_0, m2_0);
+    edgeMaterialFrame(node, t1, m1_1, m2_1);
+
+    const Vec2 omega0(kb.dot(m2_0), -kb.dot(m1_0));
+    const Vec2 omega1(kb.dot(m2_1), -kb.dot(m1_1));
+    return 0.5 * (omega0 + omega1);
+}
+
+VecX Rod::restCurvatureMagnitudes() const
+{
+    VecX mag = VecX::Zero(numNodes());
+    for (int i = 1; i < numNodes() - 1; ++i)
+        mag[i] = restCurvature(i).norm() / nodeLengths_[i];
+    return mag;
 }
 
 void Rod::updateFrames()
