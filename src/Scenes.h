@@ -20,6 +20,7 @@ struct SceneSettings
     double boardFriction = 0.10;  // Coulomb friction mu against board
     PlasticityPreset plasticityPreset = PlasticityPreset::Elastic;
     double semiPlasticYield = 12.0;  // curvature beyond which the semi-plastic cable yields [1/m]
+    bool retractFixtures = true;     // harness board: pegs and clip sink into the board at the end
     bool releaseAfterWrap = false;  // single-peg routing: release gripper after hold to inspect spring-back
 };
 
@@ -53,10 +54,11 @@ SceneSettings harnessSettings();
 // When each phase of the harness scene ends [s].
 struct HarnessTimeline
 {
-    double routed = 5.0;     // tip past the last peg and beside the clip, tail at the clamp
-    double pressed = 6.2;    // cable lifted over the clip wall and pushed down into the clip
-    double released = 7.3;   // the grippers hold the cable until here, then open
-    double retracted = 8.8;  // pegs and clip hold the cable until here, then disappear
-    double end = 11.0;       // the cable has come to rest
+    double routed = 5.0;      // tip past the last peg and beside the clip, tail at the clamp
+    double pressed = 6.2;     // cable lifted over the clip wall and pushed down into the clip
+    double released = 7.3;    // the grippers hold the cable until here, then the tip gripper opens
+    double retracting = 8.4;  // pegs and clip hold the cable, then start to sink into the board
+    double retracted = 8.8;   // their tops are level with the board: the cable is free
+    double end = 11.0;        // the cable has come to rest
 };
 inline constexpr HarnessTimeline kHarnessTimeline;

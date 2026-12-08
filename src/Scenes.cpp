@@ -210,7 +210,8 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
     contact.pegFriction = settings.pegFriction;
     contact.clipFriction = settings.clipFriction;
     contact.boardFriction = settings.boardFriction;
-    contact.fixtureRetractTime = kHarnessTimeline.retracted;
+    if (settings.retractFixtures)
+        contact.fixtureRetractTime = kHarnessTimeline.retracted;
     for (const RoutePost& post : pegs)
     {
         Peg peg;
