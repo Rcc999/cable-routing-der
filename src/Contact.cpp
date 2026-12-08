@@ -1,6 +1,32 @@
 #include "Contact.h"
 
+#include "CollisionStep.h"
+
 #include <algorithm>
+#include <limits>
+#include <utility>
+
+namespace
+{
+
+// Nodes of a friction contact with the weight of each in the slipping position (node -1: unused).
+std::array<std::pair<int, double>, 4> frictionStencil(const FrictionContact& c)
+{
+    return {{{c.nodeA, 1.0 - c.t}, {c.nodeB, c.t}, {c.nodeC, -(1.0 - c.u)}, {c.nodeD, -c.u}}};
+}
+
+// The position whose tangential change friction resists: the contact point on the cable,
+// or for self-contact its position relative to the other strand.
+Vec3 slipPosition(const FrictionContact& c, const VecX& q)
+{
+    Vec3 p = Vec3::Zero();
+    for (const auto& [node, weight] : frictionStencil(c))
+        if (node >= 0)
+            p += weight * q.segment<3>(Rod::dofX(node));
+    return p;
+}
+
+}  // namespace
 
 namespace contact
 {
@@ -78,6 +104,7 @@ double advance(const DistanceFn& distance, double travel, double alphaMax)
 ContactEnergy::ContactEnergy(const Rod& rod, const ContactScene& scene)
     : rod_(rod),
       scene_(scene),
+      self_(rod, scene.stiffness),
       function_(TinyAD::scalar_function<kDofsPerNode>(TinyAD::range(rod.numNodes())))
 {
     function_.settings.n_threads = 1;
@@ -88,6 +115,9 @@ ContactEnergy::ContactEnergy(const Rod& rod, const ContactScene& scene)
 
     for (const UClip& clip : scene_.clips)
         clipGeometry_.emplace_back(clip);
+
+    for (RingClip& ring : scene_.rings)
+        ring.axis.normalize();
 
     const Rod* r = &rod_;
     const ContactScene* sc = &scene_;
@@ -118,6 +148,23 @@ ContactEnergy::ContactEnergy(const Rod& rod, const ContactScene& scene)
         });
     }
 
+    // Segment-to-ring contact elements: one per (edge, ring) pair.
+    if (!scene_.rings.empty())
+    {
+        const int numRings = static_cast<int>(scene_.rings.size());
+        function_.add_elements<2>(TinyAD::range(rod.numEdges() * numRings), [r, sc, numRings](auto& element)
+                                  -> TINYAD_SCALAR_TYPE(element)
+        {
+            using T = TINYAD_SCALAR_TYPE(element);
+            const int idx = static_cast<int>(element.handle);
+            const int e = idx / numRings;
+            const Eigen::Vector3<T> a = element.variables(e).template head<3>();
+            const Eigen::Vector3<T> b = element.variables(e + 1).template head<3>();
+            return contact::segmentRingPenalty<T>(a, b, sc->rings[idx % numRings], r->material().radius,
+                                                  r->restEdgeLength(e), sc->stiffness);
+        });
+    }
+
     // Node-to-board contact elements: one per node if board plane is enabled.
     if (scene_.board.enabled)
     {
@@ -135,7 +182,10 @@ double ContactEnergy::value(const VecX& q) const
 {
     if (scene_.empty())
         return 0.0;
-    return function_.eval(q);
+    double energy = function_.eval(q);
+    if (scene_.selfContact)
+        energy += self_.value(q);
+    return energy;
 }
 
 void ContactEnergy::evalWithGradient(const VecX& q, double& energy, VecX& gradient) const
@@ -147,6 +197,8 @@ void ContactEnergy::evalWithGradient(const VecX& q, double& energy, VecX& gradie
         return;
     }
     function_.eval_with_gradient(q, energy, gradient);
+    if (scene_.selfContact)
+        self_.addGradient(q, energy, gradient);
 }
 
 void ContactEnergy::evalWithHessian(const VecX& q, double& energy, VecX& gradient, SparseMat& hessian,
@@ -164,11 +216,71 @@ void ContactEnergy::evalWithHessian(const VecX& q, double& energy, VecX& gradien
         function_.eval_with_hessian_proj(q, energy, gradient, hessian);
     else
         function_.eval_with_derivatives(q, energy, gradient, hessian);
+
+    if (scene_.selfContact)
+    {
+        std::vector<Triplet> triplets;
+        self_.addHessian(q, energy, gradient, triplets, projectHessian);
+        SparseMat selfHessian(q.size(), q.size());
+        selfHessian.setFromTriplets(triplets.begin(), triplets.end());
+        hessian += selfHessian;
+    }
+}
+
+double ContactEnergy::maxRingPenetration(const VecX& q) const
+{
+    double maxPen = 0.0;
+    const double r = rod_.material().radius;
+    for (const RingClip& ring : scene_.rings)
+    {
+        for (int e = 0; e < rod_.numEdges(); ++e)
+        {
+            const Vec3 a = q.segment<3>(Rod::dofX(e));
+            const Vec3 b = q.segment<3>(Rod::dofX(e + 1));
+            if (!contact::nearRing(a, b, ring, r))
+                continue;
+            const int n = 4 * contact::numRingSamples(rod_.restEdgeLength(e), ring, r);
+            for (int k = 0; k <= n; ++k)
+            {
+                const double s = static_cast<double>(k) / n;
+                const double d = contact::pointRingDistance<double>((1.0 - s) * a + s * b, ring);
+                maxPen = std::max(maxPen, ring.wireRadius + r - d);
+            }
+        }
+    }
+    return maxPen;
+}
+
+double ContactEnergy::maxSelfPenetration(const VecX& q) const
+{
+    return scene_.selfContact ? self_.maxPenetration(q) : 0.0;
+}
+
+std::optional<double> ContactEnergy::threadedArcLength(const VecX& q, int ringIndex) const
+{
+    const RingClip& ring = scene_.rings[ringIndex];
+    double arc = 0.0;
+    for (int e = 0; e < rod_.numEdges(); ++e)
+    {
+        const Vec3 a = q.segment<3>(Rod::dofX(e)) - ring.center;
+        const Vec3 b = q.segment<3>(Rod::dofX(e + 1)) - ring.center;
+        const double za = a.dot(ring.axis);
+        const double zb = b.dot(ring.axis);
+        if ((za < 0.0) != (zb < 0.0))
+        {
+            const double s = za / (za - zb);
+            if (((1.0 - s) * a + s * b).norm() < ring.ringRadius)
+                return arc + s * rod_.restEdgeLength(e);
+        }
+        arc += rod_.restEdgeLength(e);
+    }
+    return std::nullopt;
 }
 
 double ContactEnergy::collisionFreeStep(const VecX& q, const VecX& dq) const
 {
-    double alpha = 1.0;
+    double alpha = scene_.selfContact ? self_.collisionFreeStep(q, dq) : 1.0;
+    const double r = rod_.material().radius;
     for (int e = 0; e < rod_.numEdges(); ++e)
     {
         const Vec3 a = q.segment<3>(Rod::dofX(e));
@@ -199,6 +311,27 @@ double ContactEnergy::collisionFreeStep(const VecX& q, const VecX& dq) const
                 { return contact::segmentPlateDistance(aL + s * daL, bL + s * dbL, plate) - clip.wallRadius; };
                 alpha = contact::advance(gap, travel, alpha);
             }
+        }
+        for (const RingClip& ring : scene_.rings)
+        {
+            if (!contact::nearRing(a, b, ring, travel))
+                continue;
+            // Distance from the edge to the circle the wire follows: the closest of many samples,
+            // minus half their spacing so that it never overestimates.
+            const int n = contact::numRingSamples(rod_.restEdgeLength(e), ring, r);
+            const auto distance = [&](double s)
+            {
+                const Vec3 a1 = a + s * da;
+                const Vec3 b1 = b + s * db;
+                double d = std::numeric_limits<double>::infinity();
+                for (int k = 0; k <= n; ++k)
+                {
+                    const double w = static_cast<double>(k) / n;
+                    d = std::min(d, contact::pointRingDistance<double>((1.0 - w) * a1 + w * b1, ring));
+                }
+                return d - 0.5 * (b1 - a1).norm() / n;
+            };
+            alpha = collisionFreeFraction(distance, travel, kSolidCore * (ring.wireRadius + r), alpha);
         }
     }
     return alpha;
@@ -364,6 +497,65 @@ void ContactEnergy::updateFrictionState(const VecX& q, double dt)
         }
     }
 
+    // Active segment-to-ring friction contacts, at the same samples as the penalty
+    if (scene_.ringFriction > 0.0)
+    {
+        for (const RingClip& ring : scene_.rings)
+        {
+            for (int e = 0; e < rod_.numEdges(); ++e)
+            {
+                const Vec3 a = q.segment<3>(Rod::dofX(e));
+                const Vec3 b = q.segment<3>(Rod::dofX(e + 1));
+                if (!contact::nearRing(a, b, ring, r))
+                    continue;
+
+                const int n = contact::numRingSamples(rod_.restEdgeLength(e), ring, r);
+                for (int k = 0; k < n; ++k)
+                {
+                    const double s = (k + 0.5) / n;
+                    const Vec3 p = (1.0 - s) * a + s * b;
+                    const double dist = contact::pointRingDistance<double>(p, ring);
+                    const double pen = ring.wireRadius + r - dist;
+                    if (pen <= 0.0)
+                        continue;
+
+                    // Normal: from the closest point of the wire's circle to the cable.
+                    const Vec3 rel = p - ring.center;
+                    const Vec3 radial = rel - rel.dot(ring.axis) * ring.axis;
+                    const Vec3 onCircle = ring.center + ring.ringRadius * radial.normalized();
+
+                    FrictionContact fc;
+                    fc.nodeA = e;
+                    fc.nodeB = e + 1;
+                    fc.t = s;
+                    fc.pRef = p;
+                    fc.normal = (p - onCircle).normalized();
+                    fc.muLambda = scene_.ringFriction * scene_.stiffness * rod_.restEdgeLength(e) / n * pen;
+                    frictionContacts_.push_back(fc);
+                }
+            }
+        }
+    }
+
+    // Active strand-to-strand friction contacts: resist the relative motion of the two points
+    if (scene_.selfContact && scene_.selfFriction > 0.0)
+    {
+        for (const SelfContactPair& c : self_.findContacts(q))
+        {
+            FrictionContact fc;
+            fc.nodeA = c.edgeA;
+            fc.nodeB = c.edgeA + 1;
+            fc.t = c.points.s;
+            fc.nodeC = c.edgeB;
+            fc.nodeD = c.edgeB + 1;
+            fc.u = c.points.t;
+            fc.pRef = slipPosition(fc, q);
+            fc.normal = fc.pRef.normalized();
+            fc.muLambda = scene_.selfFriction * self_.normalForce(c);
+            frictionContacts_.push_back(fc);
+        }
+    }
+
     // Active node-to-board friction contacts
     if (scene_.board.enabled && scene_.boardFriction > 0.0)
     {
@@ -389,20 +581,13 @@ void ContactEnergy::updateFrictionState(const VecX& q, double dt)
 
 double ContactEnergy::frictionValue(const VecX& q) const
 {
-    if (frictionContacts_.empty())
-        return 0.0;
-
     double total = 0.0;
     const double epsU = frictionEpsU_;
-    const double epsU2 = epsU * epsU;
-
     for (const FrictionContact& c : frictionContacts_)
     {
-        const Vec3 xA = q.segment<3>(Rod::dofX(c.nodeA));
-        const Vec3 p = (c.nodeB >= 0) ? ((1.0 - c.t) * xA + c.t * q.segment<3>(Rod::dofX(c.nodeB))) : xA;
-        const Vec3 dp = p - c.pRef;
+        const Vec3 dp = slipPosition(c, q) - c.pRef;
         const Vec3 dpT = dp - dp.dot(c.normal) * c.normal;
-        const double s = std::sqrt(dpT.squaredNorm() + epsU2);
+        const double s = std::sqrt(dpT.squaredNorm() + epsU * epsU);
         total += c.muLambda * (s - epsU);
     }
     return total;
@@ -412,34 +597,19 @@ void ContactEnergy::evalFrictionWithGradient(const VecX& q, double& energy, VecX
 {
     energy = 0.0;
     gradient = VecX::Zero(q.size());
-    if (frictionContacts_.empty())
-        return;
 
     const double epsU = frictionEpsU_;
-    const double epsU2 = epsU * epsU;
-
     for (const FrictionContact& c : frictionContacts_)
     {
-        const int dofA = Rod::dofX(c.nodeA);
-        const Vec3 xA = q.segment<3>(dofA);
-        const Vec3 p = (c.nodeB >= 0) ? ((1.0 - c.t) * xA + c.t * q.segment<3>(Rod::dofX(c.nodeB))) : xA;
-        const Vec3 dp = p - c.pRef;
+        const Vec3 dp = slipPosition(c, q) - c.pRef;
         const Vec3 dpT = dp - dp.dot(c.normal) * c.normal;
-        const double s = std::sqrt(dpT.squaredNorm() + epsU2);
+        const double s = std::sqrt(dpT.squaredNorm() + epsU * epsU);
 
         energy += c.muLambda * (s - epsU);
         const Vec3 gP = (c.muLambda / s) * dpT;
-
-        if (c.nodeB < 0)
-        {
-            gradient.segment<3>(dofA) += gP;
-        }
-        else
-        {
-            const int dofB = Rod::dofX(c.nodeB);
-            gradient.segment<3>(dofA) += (1.0 - c.t) * gP;
-            gradient.segment<3>(dofB) += c.t * gP;
-        }
+        for (const auto& [node, weight] : frictionStencil(c))
+            if (node >= 0)
+                gradient.segment<3>(Rod::dofX(node)) += weight * gP;
     }
 }
 
@@ -452,26 +622,15 @@ void ContactEnergy::evalFrictionWithHessian(const VecX& q, double& energy, VecX&
         return;
 
     const double epsU = frictionEpsU_;
-    const double epsU2 = epsU * epsU;
 
     std::vector<Triplet> triplets;
     triplets.reserve(frictionContacts_.size() * 36);
 
-    auto addBlock3x3 = [&](int row0, int col0, const Mat3& block)
-    {
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                triplets.emplace_back(row0 + r, col0 + c, block(r, c));
-    };
-
     for (const FrictionContact& c : frictionContacts_)
     {
-        const int dofA = Rod::dofX(c.nodeA);
-        const Vec3 xA = q.segment<3>(dofA);
-        const Vec3 p = (c.nodeB >= 0) ? ((1.0 - c.t) * xA + c.t * q.segment<3>(Rod::dofX(c.nodeB))) : xA;
-        const Vec3 dp = p - c.pRef;
+        const Vec3 dp = slipPosition(c, q) - c.pRef;
         const Vec3 dpT = dp - dp.dot(c.normal) * c.normal;
-        const double s2 = dpT.squaredNorm() + epsU2;
+        const double s2 = dpT.squaredNorm() + epsU * epsU;
         const double s = std::sqrt(s2);
 
         energy += c.muLambda * (s - epsU);
@@ -479,22 +638,21 @@ void ContactEnergy::evalFrictionWithHessian(const VecX& q, double& energy, VecX&
         const Mat3 PT = Mat3::Identity() - c.normal * c.normal.transpose();
         const Mat3 Hp = (c.muLambda / s) * (PT - (dpT * dpT.transpose()) / s2);
 
-        if (c.nodeB < 0)
+        const auto stencil = frictionStencil(c);
+        for (const auto& [nodeI, weightI] : stencil)
         {
-            gradient.segment<3>(dofA) += gP;
-            addBlock3x3(dofA, dofA, Hp);
-        }
-        else
-        {
-            const int dofB = Rod::dofX(c.nodeB);
-            const double wA = 1.0 - c.t;
-            const double wB = c.t;
-            gradient.segment<3>(dofA) += wA * gP;
-            gradient.segment<3>(dofB) += wB * gP;
-            addBlock3x3(dofA, dofA, (wA * wA) * Hp);
-            addBlock3x3(dofA, dofB, (wA * wB) * Hp);
-            addBlock3x3(dofB, dofA, (wB * wA) * Hp);
-            addBlock3x3(dofB, dofB, (wB * wB) * Hp);
+            if (nodeI < 0)
+                continue;
+            gradient.segment<3>(Rod::dofX(nodeI)) += weightI * gP;
+            for (const auto& [nodeJ, weightJ] : stencil)
+            {
+                if (nodeJ < 0)
+                    continue;
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        triplets.emplace_back(Rod::dofX(nodeI) + row, Rod::dofX(nodeJ) + col,
+                                              weightI * weightJ * Hp(row, col));
+            }
         }
     }
 

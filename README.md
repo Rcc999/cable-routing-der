@@ -53,13 +53,15 @@ Planned modules in `src/` (added as we go):
 | `Rod.h/.cpp` | state q, v; rest lengths, rest curvature; reference frames |
 | `Frames.h` | parallel transport, reference twist, material frames (templated for TinyAD) |
 | `RodEnergy.h/.cpp` | TinyAD elements: stretch, bend + twist |
-| `Contact.h/.cpp` | peg and clip distance functions, penalty, lagged friction, collision-free step length |
+| `Contact.h/.cpp` | peg, U-clip and ring clip distance functions, penalty, lagged friction, collision-free step length |
+| `SelfContact.h/.cpp` | contact of the cable with itself: edge pairs, penalty |
+| `CollisionStep.h` | how far a Newton step may go before the cable hits a ring or another strand |
 | `Gripper.h/.cpp` | scripted waypoints, fixed dofs, gradient/Hessian masking |
 | `Plasticity.h` | yield rule on rest curvature |
 | `Simulator.h/.cpp` | `step()`: predict, Newton with line search, update |
 | `TautRoute.h/.cpp` | shortest path around posts; the harness grippers follow it |
 | `ShapeMetrics.h` | how much of its routed shape a cable keeps |
-| `Scenes.cpp` | cantilever, twist buckling, single peg, harness board |
+| `Scenes.cpp` | cantilever, twist buckling, single peg, harness board, overhand knot, ring clip |
 | `HarnessView.h` | viewer part of the harness board: three materials side by side |
 
 Any `.cpp` in `src/` other than `main.cpp` is compiled into `cable_core`; any `.cpp` in
@@ -98,7 +100,14 @@ one nearly all. `test_harness_board` checks this, together with convergence, pen
 | 07.12 | **Desired target:** harness board, 3–4 pegs + U-clip, three materials | side-by-side release |
 | 15.12 | Tuning, rendering, **final presentation** | |
 
-Bonus: self-contact, cable sliding through a ring clip, gripper hand-over, Blender rendering.
+Bonus, done:
+
+| Bonus | Scenes in the viewer | Validation |
+|---|---|---|
+| Self-contact with friction | *Overhand knot*; *Twist buckling* with 6 turns, slack 0.35, 100 nodes | knot stays tied (knot determinant); bending energy → πB/R for a thin cable; twist + writhe = applied turns |
+| Cable sliding through a closed ring clip with friction | *Ring clip* | tension ratio e^{μπ} (soft cable) and (1 + sin β)/(1 − sin β), tan β = μ (stiff cable, touches at one point) |
+
+Bonus, open: gripper hand-over, Blender rendering.
 
 ## References
 

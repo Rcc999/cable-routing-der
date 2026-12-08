@@ -25,9 +25,12 @@ namespace
 {
 
 const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing",
-                            "Harness board"};
+                            "Harness board", "Overhand knot", "Ring clip"};
 const char* plasticityNames[] = {"Elastic", "Semi-plastic", "Plastic"};
+constexpr int kTwistScene = 2;
 constexpr int kHarnessScene = 4;
+constexpr int kKnotScene = 5;
+constexpr int kRingScene = 6;
 int sceneIndex = kHarnessScene;
 SceneSettings settings;
 std::unique_ptr<Simulator> sim;  // every scene but the harness board, which has its own view
@@ -89,6 +92,41 @@ void registerPegMesh(const std::string& name, const Peg& peg, int slices = 32)
     polyscope::registerSurfaceMesh(name, verts, faces)->setSurfaceColor({0.35, 0.42, 0.52});
 }
 
+// Build the torus mesh of a ring clip.
+void registerRingMesh(const std::string& name, const RingClip& ring, int slices = 48, int sides = 16)
+{
+    const Vec3 axis = ring.axis.normalized();
+    const Vec3 u = frames::initialDirector(axis);
+    const Vec3 v = axis.cross(u);
+
+    std::vector<Vec3> verts;
+    std::vector<std::array<size_t, 4>> faces;
+    for (int i = 0; i < slices; ++i)
+    {
+        const double a = 2.0 * std::numbers::pi * i / slices;
+        const Vec3 radial = std::cos(a) * u + std::sin(a) * v;
+        for (int j = 0; j < sides; ++j)
+        {
+            const double b = 2.0 * std::numbers::pi * j / sides;
+            verts.push_back(ring.center + (ring.ringRadius + ring.wireRadius * std::cos(b)) * radial +
+                            ring.wireRadius * std::sin(b) * axis);
+            const size_t i1 = (i + 1) % slices, j1 = (j + 1) % sides;
+            faces.push_back({static_cast<size_t>(i) * sides + j, i1 * sides + j, i1 * sides + j1,
+                             static_cast<size_t>(i) * sides + j1});
+        }
+    }
+    auto* mesh = polyscope::registerSurfaceMesh(name, verts, faces);
+    mesh->setSurfaceColor({0.22, 0.28, 0.36});
+    mesh->setSmoothShade(true);
+}
+
+// Cables are drawn three times too thick to be visible from afar, except where the cable touches
+// itself or a thin wire: only the true radius shows that surfaces meet without overlapping.
+bool drawTrueRadius()
+{
+    return sceneIndex == kTwistScene || sceneIndex == kKnotScene || sceneIndex == kRingScene;
+}
+
 // Send current node positions, strains, twists, material directors, and gripper markers to Polyscope.
 void updateCable()
 {
@@ -120,11 +158,14 @@ void clearSceneStructures()
     polyscope::removeStructure("grippers", false);
     polyscope::removeStructure("gripper path", false);
     for (int p = 0; p < 16; ++p)
+    {
         polyscope::removeStructure("peg_" + std::to_string(p), false);
+        polyscope::removeStructure("ring_" + std::to_string(p), false);
+    }
     gripperCloud = nullptr;
 }
 
-// Draw scene-specific fixtures: cantilever wall, harness board, pegs, gripper path.
+// Draw scene-specific fixtures: cantilever wall, board, pegs, rings, gripper path.
 void drawFixtures()
 {
     clearSceneStructures();
@@ -146,6 +187,8 @@ void drawFixtures()
     const ContactScene& cs = sim->contactScene();
     for (size_t p = 0; p < cs.pegs.size(); ++p)
         registerPegMesh("peg_" + std::to_string(p), cs.pegs[p]);
+    for (size_t k = 0; k < cs.rings.size(); ++k)
+        registerRingMesh("ring_" + std::to_string(k), cs.rings[k]);
 
     if (cs.board.enabled)
     {
@@ -168,7 +211,7 @@ void drawFixtures()
         for (const Gripper& g : sim->grippers())
             gripperPos.push_back(sim->rod().position(g.node()));
         gripperCloud = polyscope::registerPointCloud("grippers", gripperPos);
-        gripperCloud->setPointRadius(5.5 * settings.material.radius, false);
+        gripperCloud->setPointRadius((drawTrueRadius() ? 3.0 : 5.5) * settings.material.radius, false);
         gripperCloud->setPointColor({0.15, 0.55, 0.85});
 
         // Show scripted path for single-peg routing.
@@ -206,8 +249,14 @@ void resetScene()
     case 1:
         sim = makeCantilever(settings);
         break;
-    case 2:
+    case kTwistScene:
         sim = makeTwistBuckling(settings);
+        break;
+    case kKnotScene:
+        sim = makeOverhandKnot(settings);
+        break;
+    case kRingScene:
+        sim = makeRingClip(settings);
         break;
     case 3:
     default:
@@ -216,9 +265,8 @@ void resetScene()
     }
     sim->timeStep = timeStep;
 
-    // Drawn 3x thicker than the real cable so it is easy to see.
     cable = polyscope::registerCurveNetworkLine("cable", sim->rod().positions());
-    cable->setRadius(3.0 * settings.material.radius, false);
+    cable->setRadius((drawTrueRadius() ? 1.0 : 3.0) * settings.material.radius, false);
     cable->setColor({0.85, 0.45, 0.15});
 
     // Optional quantities under Structures > cable.
@@ -227,8 +275,7 @@ void resetScene()
     restCurvColors = cable->addNodeScalarQuantity("rest curvature [1/m]", sim->rod().restCurvatureMagnitudes());
     frameVectors = cable->addEdgeVectorQuantity("material frame m1", sim->rod().materialDirectors());
     frameVectors->setVectorLengthScale(0.015, false);
-    if (sceneIndex == 2)
-        frameVectors->setEnabled(true);
+    frameVectors->setEnabled(sceneIndex == kTwistScene);
 
     // Dark spheres on statically fixed nodes (excluding moving gripper nodes).
     std::vector<Vec3> fixedNodes;
@@ -243,16 +290,17 @@ void resetScene()
         if (!isGripper)
             fixedNodes.push_back(sim->rod().position(i));
     }
-    polyscope::registerPointCloud("fixed nodes", fixedNodes)
-        ->setPointRadius(4.5 * settings.material.radius, false)
-        ->setPointColor({0.15, 0.15, 0.15});
+    if (!fixedNodes.empty())
+        polyscope::registerPointCloud("fixed nodes", fixedNodes)
+            ->setPointRadius(4.5 * settings.material.radius, false)
+            ->setPointColor({0.15, 0.15, 0.15});
 
     drawFixtures();
     updateCable();
 
     // Camera framing per scene.
     const float L = static_cast<float>(settings.length);
-    if (sceneIndex == 2)
+    if (sceneIndex == kTwistScene)
     {
         polyscope::state::boundingBox = {glm::vec3(-0.1f * L, -0.4f * L, -0.4f * L),
                                          glm::vec3(1.1f * L, 0.4f * L, 0.4f * L)};
@@ -267,6 +315,20 @@ void resetScene()
         polyscope::state::lengthScale = 1.5f * L;
         const glm::vec3 center(0.45f * L, 0.12f * L, 0.02f * L);
         polyscope::view::lookAt(center + glm::vec3(0.0f, -1.1f * L, 1.35f * L), center);
+    }
+    else if (sceneIndex == kKnotScene)
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.18f, -0.04f, -0.04f), glm::vec3(0.18f, 0.04f, 0.07f)};
+        polyscope::state::lengthScale = 0.4f;
+        const glm::vec3 center(0.0f, 0.0f, 0.015f);
+        polyscope::view::lookAt(center + glm::vec3(0.0f, -0.30f, 0.08f), center);
+    }
+    else if (sceneIndex == kRingScene)
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.08f, -0.08f, -0.28f), glm::vec3(0.08f, 0.08f, 0.02f)};
+        polyscope::state::lengthScale = 0.4f;
+        const glm::vec3 center(0.0f, 0.0f, -0.11f);
+        polyscope::view::lookAt(center + glm::vec3(0.12f, -0.34f, 0.08f), center);
     }
     else
     {
@@ -285,9 +347,13 @@ void callback()
     ImGui::Begin("Simulation", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PushItemWidth(ImGui::GetFontSize() * 8.0f);
 
+    const int previousScene = sceneIndex;
     if (ImGui::Combo("scene", &sceneIndex, sceneNames, IM_ARRAYSIZE(sceneNames)))
     {
         playing = false;
+        // The ring clip scene needs a softer cable than all others.
+        if (sceneIndex != previousScene && (sceneIndex == kRingScene || previousScene == kRingScene))
+            settings.material = (sceneIndex == kRingScene ? ringClipSettings() : SceneSettings{}).material;
         resetScene();
     }
 
@@ -331,10 +397,22 @@ void callback()
         return;
     }
     ImGui::InputDouble("E [Pa]", &settings.material.youngsModulus, 0.0, 0.0, "%.2e");
-    ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
+    if (sceneIndex != kKnotScene && sceneIndex != kRingScene)  // these choose their own node spacing
+        ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
     if (sceneIndex == 1)
         ImGui::Checkbox("clamp (fix node 1 too)", &settings.clamp);
-    if (sceneIndex == 2)
+    if (sceneIndex == kTwistScene || sceneIndex == kKnotScene)
+    {
+        ImGui::Checkbox("self-contact", &settings.selfContact);
+        const double muMin = 0.0, muMax = 0.5;
+        ImGui::SliderScalar("self mu", ImGuiDataType_Double, &settings.selfFriction, &muMin, &muMax, "%.2f");
+    }
+    if (sceneIndex == kRingScene)
+    {
+        const double muMin = 0.0, muMax = 1.0;
+        ImGui::SliderScalar("ring mu", ImGuiDataType_Double, &settings.ringFriction, &muMin, &muMax, "%.2f");
+    }
+    if (sceneIndex == kTwistScene)
     {
         const double tMin = 0.0, tMax = 6.0;
         ImGui::SliderScalar("twist [turns]", ImGuiDataType_Double, &settings.twistTurns, &tMin, &tMax, "%.2f");
@@ -381,6 +459,21 @@ void callback()
     {
         const double penRatio = 100.0 * sim->maxPegPenetration() / sim->rod().material().radius;
         ImGui::Text("peg pen         %.2f %% of r", penRatio);
+    }
+    if (sim->contactScene().selfContact)
+        ImGui::Text("self pen        %.2f %% of r", 100.0 * sim->maxSelfPenetration() / sim->rod().material().radius);
+    if (!sim->contactScene().rings.empty())
+    {
+        ImGui::Text("ring pen        %.2f %% of r", 100.0 * sim->maxRingPenetration() / sim->rod().material().radius);
+        if (const auto arc = sim->threadedArcLength(0))
+        {
+            double length = 0.0;
+            for (int e = 0; e < sim->rod().numEdges(); ++e)
+                length += sim->rod().restEdgeLength(e);
+            ImGui::Text("ring            %.1f mm left | %.1f mm right", 1e3 * *arc, 1e3 * (length - *arc));
+        }
+        else
+            ImGui::Text("ring            cable ran out");
     }
     if (sim->contactScene().hasFriction())
         ImGui::Text("fric contacts   %d", sim->activeFrictionContacts());

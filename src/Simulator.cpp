@@ -35,8 +35,10 @@ void Simulator::step()
     const VecX qHat = rod_.q + h * rod_.v;
 
     // Start Newton from the prediction, with fixed unknowns at their prescribed values.
-    // A fast cable could already be behind a peg or clip wall there, where the penalty would
-    // push it out the wrong side, so stop the free unknowns before the first collision.
+    // A fast cable could already have passed through a peg, clip wall, ring or another strand there,
+    // and the penalty would push it out the wrong side, so stop the free unknowns before the first
+    // collision. Gripped nodes still move all the way: a gripper must not jump across one of these
+    // within one step.
     VecX q = qHat;
     bc_.apply(q);
     const double alphaStart = contact_.collisionFreeStep(qPrev, q - qPrev);
@@ -106,13 +108,27 @@ void Simulator::step()
         }
         bc_.maskHessian(H);
 
-        solver.compute(H);
         VecX dq;
-        bool validStep = (solver.info() == Eigen::Success && solver.vectorD().minCoeff() > 0.0);
-        if (validStep)
+        const auto solveIfPositiveDefinite = [&]
         {
+            solver.compute(H);
+            if (solver.info() != Eigen::Success || solver.vectorD().minCoeff() <= 0.0)
+                return false;
             dq = solver.solve(-g);
-            validStep = dq.allFinite() && (g.dot(dq) < 0.0);
+            return dq.allFinite() && g.dot(dq) < 0.0;
+        };
+        bool validStep = solveIfPositiveDefinite();
+
+        if (!validStep && newton.tryInertiaShift)
+        {
+            for (double c = 1.0; c < 1e7 && !validStep; c *= 10.0)
+            {
+                H += 0.9 * c * inertiaHessian;  // adds up to c * M / h^2 (up to 10 % for the first)
+                validStep = solveIfPositiveDefinite();
+            }
+            // Running into a collision means it is heading for the far side of a ring or strand.
+            // The more cautious projection below then finds its way back, this one may not.
+            validStep = validStep && contact_.collisionFreeStep(q, dq) == 1.0;
         }
 
         if (!validStep)
@@ -128,8 +144,8 @@ void Simulator::step()
                 break;
         }
 
-        // Backtracking line search until Phi decreases and is finite, starting from the
-        // longest step that does not cross a peg or clip wall.
+        // Backtracking line search until Phi decreases and is finite, starting from the longest
+        // step that does not cross a peg, clip wall, ring or other strand.
         double alpha = contact_.collisionFreeStep(q, dq);
         VecX qNew = q + alpha * dq;
         double phiNew = objective(qNew, qHat, fg);
@@ -238,6 +254,21 @@ double Simulator::maxClipPenetration() const
 double Simulator::clipSeatedFraction(int clip) const
 {
     return contact_.clipSeatedFraction(rod_.q, clip);
+}
+
+double Simulator::maxRingPenetration() const
+{
+    return contact_.maxRingPenetration(rod_.q);
+}
+
+double Simulator::maxSelfPenetration() const
+{
+    return contact_.maxSelfPenetration(rod_.q);
+}
+
+std::optional<double> Simulator::threadedArcLength(int ring) const
+{
+    return contact_.threadedArcLength(rod_.q, ring);
 }
 
 int Simulator::activeFrictionContacts() const

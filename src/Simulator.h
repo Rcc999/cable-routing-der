@@ -7,6 +7,7 @@
 #include "Rod.h"
 #include "RodEnergy.h"
 
+#include <optional>
 #include <vector>
 
 struct NewtonSettings
@@ -15,6 +16,12 @@ struct NewtonSettings
     double gradientTolerance = 1e-9;  // stop when the largest force on a free unknown is below this
     double stepTolerance = 1e-12;     // or when the Newton step gets this small
     int maxLineSearchHalvings = 30;
+
+    // What to do when the exact Hessian is indefinite (buckling, strands slipping past each other).
+    // false: project every element's Hessian to be positive definite. Robust, but makes the rod look
+    //        much stiffer than it is, which can take hundreds of tiny steps in scenes with knots.
+    // true:  first try the exact Hessian with extra inertia c * M / h^2, for growing c.
+    bool tryInertiaShift = false;
 };
 
 // What happened during the last step()
@@ -59,6 +66,9 @@ public:
     double maxClipPenetration() const;
     double clipSeatedFraction(int clip) const;
     bool fixturesActive() const { return contact_.fixturesActive(); }
+    double maxRingPenetration() const;
+    double maxSelfPenetration() const;
+    std::optional<double> threadedArcLength(int ring) const;
     int activeFrictionContacts() const;
 
     double timeStep = 1.0 / 60.0;

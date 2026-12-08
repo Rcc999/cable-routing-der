@@ -22,6 +22,9 @@ struct SceneSettings
     double semiPlasticYield = 12.0;  // curvature beyond which the semi-plastic cable yields [1/m]
     bool retractFixtures = true;     // harness board: pegs and clip sink into the board at the end
     bool releaseAfterWrap = false;  // single-peg routing: release gripper after hold to inspect spring-back
+    bool selfContact = true;        // overhand knot, twist buckling: the cable collides with itself
+    double selfFriction = 0.10;     // Coulomb friction mu of the cable against itself
+    double ringFriction = 0.50;     // Coulomb friction mu against ring clips
 };
 
 // Hanging chain: a straight rod along +x from the origin, node 0 pinned there,
@@ -62,3 +65,21 @@ struct HarnessTimeline
     double end = 11.0;        // the cable has come to rest
 };
 inline constexpr HarnessTimeline kHarnessTimeline;
+
+// Overhand knot (zero gravity): a cable tied into a loose overhand knot. Two grippers pull its
+// ends apart along x until kKnotPullEnd and the knot tightens. Without self-contact the strands
+// pass through each other and the knot falls apart into a plain arc.
+constexpr double kKnotPullEnd = 5.0;
+std::unique_ptr<Simulator> makeOverhandKnot(const SceneSettings& settings);
+
+// Ring clip: a soft cable hangs over the wire of a closed ring, its long side on the left. A
+// gripper pulls the right end down, dragging the cable through the ring, and lets go at
+// kRingReleaseTime with the left side still 1.5 times as heavy as the right one. Enough friction
+// holds that; with too little, the cable slides back and runs out of the ring.
+// The limit: a cable this stiff touches the wire at one point only, where friction can hold a
+// weight ratio of (1 + sin b) / (1 - sin b) with tan b = mu (see test_ring_clip). That gives
+// mu > 0.23, and 0.3 in practice because the release shakes the cable.
+// Use ringClipSettings(): the default cable is too stiff to hang down on both sides.
+constexpr double kRingReleaseTime = 2.5;
+SceneSettings ringClipSettings();
+std::unique_ptr<Simulator> makeRingClip(const SceneSettings& settings);

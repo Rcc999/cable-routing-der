@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rod.h"
+#include "SelfContact.h"
 
 #include <TinyAD/ScalarFunction.hh>
 
@@ -8,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -46,23 +48,47 @@ struct UClip
     Vec3 sideDir() const { return openDir.cross(forward).normalized(); }
 };
 
+// Rigid closed ring clip: a torus made of round wire. The cable is threaded through the hole and
+// can slide along it, but, unlike with a U-clip, it can only leave through one of its ends.
+struct RingClip
+{
+    Vec3 center = Vec3::Zero();
+    Vec3 axis = Vec3::UnitX();   // unit normal of the ring plane (direction the cable passes through)
+    double ringRadius = 0.006;   // radius of the circle the wire follows [m]
+    double wireRadius = 0.0015;  // radius of the wire itself [m]
+
+    // Radius of the free hole.
+    double innerRadius() const { return ringRadius - wireRadius; }
+};
+
 struct ContactScene
 {
     std::vector<Peg> pegs;
     std::vector<UClip> clips;
+    std::vector<RingClip> rings;
     BoardPlane board;
     double stiffness = 5e6;      // penalty stiffness per unit cable length [N / m^2]
     double pegFriction = 0.0;    // Coulomb friction coefficient mu against pegs
     double clipFriction = 0.0;   // Coulomb friction coefficient mu against U-clips
     double boardFriction = 0.0;  // Coulomb friction coefficient mu against board
+    double ringFriction = 0.0;   // Coulomb friction coefficient mu against ring clips
+    double selfFriction = 0.0;   // Coulomb friction coefficient mu of the cable against itself
     double frictionEpsV = 1e-3;  // velocity regularization threshold [m/s]
+    bool selfContact = false;    // cable collides with itself
 
     // Pegs and clips (unless marked otherwise) retract into the board at this time, leaving the
     // cable lying free on it.
     double fixtureRetractTime = std::numeric_limits<double>::infinity();
 
-    bool empty() const { return pegs.empty() && clips.empty() && !board.enabled; }
-    bool hasFriction() const { return pegFriction > 0.0 || clipFriction > 0.0 || boardFriction > 0.0; }
+    bool empty() const
+    {
+        return pegs.empty() && clips.empty() && rings.empty() && !board.enabled && !selfContact;
+    }
+    bool hasFriction() const
+    {
+        return pegFriction > 0.0 || clipFriction > 0.0 || boardFriction > 0.0 || ringFriction > 0.0 ||
+               (selfContact && selfFriction > 0.0);
+    }
 };
 
 // Lagged contact snapshot frozen at the start of a time step for regularized Coulomb friction.
@@ -74,6 +100,12 @@ struct FrictionContact
     Vec3 pRef = Vec3::Zero();     // contact point at start of step
     Vec3 normal = Vec3::UnitZ();  // unit outward contact normal
     double muLambda = 0.0;        // mu * lagged normal force [N]
+
+    // Self-contact only: the other body is not at rest but the point (1 - u) * xC + u * xD of
+    // segment [nodeC, nodeD], and p(q) above becomes the relative position of the two points.
+    int nodeC = -1;
+    int nodeD = -1;
+    double u = 0.0;
 };
 
 namespace contact
@@ -249,10 +281,68 @@ T segmentClipPenalty(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, con
 // Exact distance from segment [a, b] (clip coordinates) to the mid-surface of a plate.
 double segmentPlateDistance(const Vec3& a, const Vec3& b, const Plate& plate);
 
+// Distance from point p to the circle the wire of `ring` follows.
+template <typename T>
+T pointRingDistance(const Eigen::Vector3<T>& p, const RingClip& ring)
+{
+    using std::sqrt;
+    const Eigen::Vector3<T> axis = toVec3<T>(ring.axis);
+    const Eigen::Vector3<T> rel = p - toVec3<T>(ring.center);
+    const T z = rel.dot(axis);
+    const Eigen::Vector3<T> radial = rel - z * axis;
+    const T dr = sqrt(radial.squaredNorm() + T(1e-24)) - T(ring.ringRadius);
+    return sqrt(dr * dr + z * z + T(1e-24));
+}
+
+// Contact samples per edge against a ring. The wire is thin, so the cable only touches it over a
+// short patch. Samples a twentieth of the contact radius apart resolve that patch, so the penalty
+// stays practically constant while the cable slides through: no bumps that would act as friction.
+// (The nodes matter too: where a cable bends around the wire, edges should be no longer than the
+// contact radius, or the corners of the polyline have to be pulled over it one by one.)
+inline int numRingSamples(double edgeLength, const RingClip& ring, double cableRadius)
+{
+    return std::max(4, static_cast<int>(std::ceil(edgeLength / (0.05 * (ring.wireRadius + cableRadius)))));
+}
+
+// True if segment [a, b] might come within `margin` of the wire of `ring`.
+inline bool nearRing(const Vec3& a, const Vec3& b, const RingClip& ring, double margin)
+{
+    const double reach = ring.ringRadius + ring.wireRadius + margin + 0.5 * (b - a).norm();
+    return (0.5 * (a + b) - ring.center).squaredNorm() < reach * reach;
+}
+
+// Quadratic contact penalty of cable segment [a, b] against a ring clip, integrated along the
+// edge with the midpoint rule. Integrating, rather than using the single closest point, also
+// covers a steeply inclined cable that touches both sides of the hole at once.
+template <typename T>
+T segmentRingPenalty(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, const RingClip& ring,
+                     double cableRadius, double edgeLength, double stiffness)
+{
+    const Vec3 aVal = TinyAD::to_passive(a);
+    const Vec3 bVal = TinyAD::to_passive(b);
+    T energy(0.0);
+    if (!nearRing(aVal, bVal, ring, cableRadius))
+        return energy;
+
+    const double contactRadius = ring.wireRadius + cableRadius;
+    const int n = numRingSamples(edgeLength, ring, cableRadius);
+    for (int k = 0; k < n; ++k)
+    {
+        // Cheap check without derivatives first: almost all samples are not touching.
+        const double s = (k + 0.5) / n;
+        if (pointRingDistance<double>((1.0 - s) * aVal + s * bVal, ring) >= contactRadius)
+            continue;
+        const Eigen::Vector3<T> p = T(1.0 - s) * a + T(s) * b;
+        const T pen = T(contactRadius) - pointRingDistance<T>(p, ring);
+        energy += T(0.5 * stiffness * edgeLength / n) * pen * pen;
+    }
+    return energy;
+}
+
 }  // namespace contact
 
 // Total contact penalty energy + lagged regularized Coulomb friction for a rod
-// against all pegs, U-clips and the optional board plane.
+// against all pegs, U-clips, ring clips, the optional board plane, and itself.
 class ContactEnergy
 {
 public:
@@ -272,9 +362,9 @@ public:
     void setTime(double time) { fixturesActive_ = time < scene_.fixtureRetractTime; }
     bool fixturesActive() const { return fixturesActive_; }
 
-    // Largest alpha in [0, 1] such that moving from q to q + alpha * dq never brings the
-    // centerline into a solid peg or clip wall. However fast the cable moves, it can then only
-    // get past one by going around it.
+    // Largest alpha in [0, 1] such that moving from q to q + alpha * dq takes the cable neither
+    // through a peg, clip wall or ring, nor through itself. However fast it moves, it can then only
+    // get past one of them by going around it.
     double collisionFreeStep(const VecX& q, const VecX& dq) const;
 
     // Snapshot active contacts at q (start of step) to build the lagged Coulomb friction potential.
@@ -297,12 +387,23 @@ public:
     // Fraction (0 to 1) of the clip's channel length that has cable lying inside it.
     double clipSeatedFraction(const VecX& q, int clip) const;
 
+    // Maximum penetration into the wire of any ring clip in meters (>= 0).
+    double maxRingPenetration(const VecX& q) const;
+
+    // Maximum overlap of the cable with itself in meters (>= 0); 0 if self-contact is off.
+    double maxSelfPenetration(const VecX& q) const;
+
+    // Rest arc length (from node 0) of the point where the cable passes through the hole of a
+    // ring, or nothing if the cable is not threaded through it.
+    std::optional<double> threadedArcLength(const VecX& q, int ring) const;
+
 private:
     const Rod& rod_;
     ContactScene scene_;
     std::vector<contact::ClipGeometry> clipGeometry_;
     bool fixturesActive_ = true;
     bool isActive(const contact::ClipGeometry& clip) const { return fixturesActive_ || !clip.retracts; }
+    SelfContact self_;
     TinyAD::ScalarFunction<kDofsPerNode, double, Eigen::Index> function_;
     std::vector<FrictionContact> frictionContacts_;
     double frictionEpsU_ = 1e-6;
