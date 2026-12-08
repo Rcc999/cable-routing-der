@@ -39,7 +39,7 @@ public:
 
         const float depth = static_cast<float>(kSpacing * (boards_.size() - 1));
         const glm::vec3 center(0.36f, -0.5f * depth, 0.0f);
-        polyscope::state::boundingBox = {glm::vec3(-0.75f, -depth - 0.12f, -0.01f), glm::vec3(0.8f, 0.1f, 0.05f)};
+        polyscope::state::boundingBox = {glm::vec3(-0.75f, -depth - 0.12f, -0.034f), glm::vec3(0.8f, 0.1f, 0.05f)};
         polyscope::state::lengthScale = 1.0f;
         const float distance = boards_.size() > 1 ? 1.0f : 0.75f;
         polyscope::view::lookAt(center + distance * glm::vec3(0.0f, -0.45f, 0.9f), center);
@@ -74,6 +74,7 @@ public:
         ImGui::SliderScalar("peg mu", ImGuiDataType_Double, &settings.pegFriction, &muMin, &muMax, "%.2f");
         ImGui::SliderScalar("clip mu", ImGuiDataType_Double, &settings.clipFriction, &muMin, &muMax, "%.2f");
         ImGui::SliderScalar("board mu", ImGuiDataType_Double, &settings.boardFriction, &muMin, &muMax, "%.2f");
+        ImGui::Checkbox("retract pegs and clip at the end", &settings.retractFixtures);
     }
 
     void statePanel() const
@@ -81,7 +82,7 @@ public:
         const double t = boards_.front().sim->time();
         ImGui::SeparatorText("State");
         ImGui::Text("time   %.2f s", t);
-        ImGui::Text("phase  %s", phaseName(t));
+        ImGui::Text("phase  %s", phaseName(t, std::isfinite(boards_.front().sim->contactScene().fixtureRetractTime)));
 
         if (ImGui::BeginTable("materials", static_cast<int>(boards_.size()) + 1, ImGuiTableFlags_SizingFixedFit))
         {
@@ -154,7 +155,7 @@ private:
         bool routedDrawn = false;
     };
 
-    static const char* phaseName(double t)
+    static const char* phaseName(double t, bool retracts)
     {
         if (t < kHarnessTimeline.routed)
             return "threading the pegs";
@@ -162,9 +163,11 @@ private:
             return "pressing into the clip";
         if (t < kHarnessTimeline.released)
             return "holding";
-        if (t < kHarnessTimeline.retracted)
+        if (t < kHarnessTimeline.retracting || !retracts)
             return "released, held by pegs and clip";
-        return "pegs and clip retracted";
+        if (t < kHarnessTimeline.retracted)
+            return "pegs and clip retracting";
+        return "pegs and clip retracted, cable free";
     }
 
     static void percentOrDash(bool known, double fraction)
@@ -254,7 +257,8 @@ private:
         board.cable->setColor(board.color);
 
         const Mat3 I = Mat3::Identity();
-        addBox("board" + tag, offset + Vec3(0.025, -0.01, -0.004), Vec3(0.775, 0.1, 0.004), I, {0.90, 0.91, 0.92});
+        // Thick enough for the pegs to sink into it without coming out underneath.
+        addBox("board" + tag, offset + Vec3(0.025, -0.01, -0.017), Vec3(0.775, 0.1, 0.017), I, {0.90, 0.91, 0.92});
         addBox("clamp" + tag, offset + Vec3(0.0, 0.0, 0.5 * r), Vec3(0.009, 0.012, 2.5 * r), I, {0.25, 0.27, 0.30});
 
         const ContactScene& scene = board.sim->contactScene();
@@ -322,8 +326,12 @@ private:
                 board.routedDrawn = true;
             }
 
-            // Retracted fixtures sink until only their top faces show.
-            const double sink = std::clamp((sim.time() - kHarnessTimeline.retracted) / 0.2, 0.0, 1.0);
+            // Retracting fixtures sink until only their top faces show. They are fully down at the
+            // moment the simulation lets go of them, so the cable never sweeps through a peg.
+            const double sinkTime = kHarnessTimeline.retracted - kHarnessTimeline.retracting;
+            const double sink = std::isfinite(sim.contactScene().fixtureRetractTime)
+                                    ? std::clamp((sim.time() - kHarnessTimeline.retracting) / sinkTime, 0.0, 1.0)
+                                    : 0.0;
             for (const Fixture& fixture : board.fixtures)
                 fixture.mesh->setPosition(glm::vec3(0.0f, 0.0f, static_cast<float>(-sink * (fixture.height - 2e-4))));
         }

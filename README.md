@@ -78,7 +78,8 @@ material. Phases (`kHarnessTimeline` in `Scenes.h`):
 | 5.0 s | the tip gripper threads the cable around four pegs on alternating sides; the tail gripper follows and docks at the clamp |
 | 6.2 s | the tip is lifted over the clip wall and pressed down into the U-clip |
 | 7.3 s | hold, then the tip gripper opens |
-| 8.8 s | pegs and clip alone hold the cable, then they retract into the board |
+| 8.4 s | pegs and clip alone hold the cable |
+| 8.8 s | pegs and clip sink into the board, like retractable pins (can be switched off) |
 | 11.0 s | the cable relaxes; the thin black line is the routed shape |
 
 The elastic cable straightens, the semi-plastic one keeps about half of its bend, the plastic
