@@ -16,6 +16,7 @@ struct SceneSettings
     double pegRadius = 0.02;      // single-peg routing: peg radius [m]
     double wrapDegrees = 210.0;   // single-peg routing: gripper wrap angle around peg [deg]
     double pegFriction = 0.25;    // Coulomb friction mu against pegs
+    double clipFriction = 0.20;   // Coulomb friction mu against U-clips
     double boardFriction = 0.10;  // Coulomb friction mu against board
     PlasticityPreset plasticityPreset = PlasticityPreset::Elastic;
     bool releaseAfterWrap = false;  // single-peg routing: release gripper after hold to inspect spring-back
@@ -37,3 +38,10 @@ std::unique_ptr<Simulator> makeTwistBuckling(const SceneSettings& settings);
 // Single-peg routing: a cable resting on a harness board with one fixed peg.
 // The left end is clamped; a scripted gripper wraps the right end around the peg.
 std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings);
+
+// Harness-board routing (Desired Target): a scripted gripper routes the cable around
+// 4 pegs along a convex-hull involute, lifts over and presses the tail into a U-clip,
+// holds briefly, then releases at t = kHarnessBoardReleaseTime.
+constexpr double kHarnessBoardPressDoneTime = 4.2;
+constexpr double kHarnessBoardReleaseTime = 4.8;
+std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
