@@ -54,7 +54,9 @@ public:
     double bendEnergy() const;
     double twistEnergy() const;
     double contactEnergy() const;
+    double frictionEnergy() const;
     double maxPegPenetration() const;
+    int activeFrictionContacts() const;
 
     double timeStep = 1.0 / 60.0;
     Vec3 gravity = Vec3(0, 0, -9.81);

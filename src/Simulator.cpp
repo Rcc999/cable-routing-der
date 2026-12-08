@@ -24,6 +24,9 @@ void Simulator::step()
     for (const Gripper& gripper : grippers_)
         gripper.apply(nextTime, bc_);
 
+    // Snapshot active contacts at start of step for lagged Coulomb friction.
+    contact_.updateFrictionState(rod_.q, h);
+
     // Prediction: where the rod goes if it just keeps its velocity.
     const VecX qPrev = rod_.q;
     const VecX qHat = rod_.q + h * rod_.v;
@@ -60,6 +63,16 @@ void Simulator::step()
                 contact_.evalWithHessian(q, contactE, contactG, contactH, projectHessian);
                 energyGradient += contactG;
                 energyHessian += contactH;
+            }
+
+            if (contact_.hasActiveFriction())
+            {
+                double frictionE = 0.0;
+                VecX frictionG;
+                SparseMat frictionH;
+                contact_.evalFrictionWithHessian(q, frictionE, frictionG, frictionH);
+                energyGradient += frictionG;
+                energyHessian += frictionH;
             }
 
             gOut = M.cwiseProduct(q - qHat) / (h * h) - fg + energyGradient;
@@ -149,7 +162,7 @@ double Simulator::objective(const VecX& q, const VecX& qHat, const VecX& gravity
     const double h = timeStep;
     const VecX d = q - qHat;
     const double inertia = 0.5 / (h * h) * d.dot(rod_.massPerDof().cwiseProduct(d));
-    return inertia - gravityForce.dot(q) + energy_.value(q) + contact_.value(q);
+    return inertia - gravityForce.dot(q) + energy_.value(q) + contact_.value(q) + contact_.frictionValue(q);
 }
 
 double Simulator::kineticEnergy() const
@@ -187,7 +200,17 @@ double Simulator::contactEnergy() const
     return contact_.value(rod_.q);
 }
 
+double Simulator::frictionEnergy() const
+{
+    return contact_.frictionValue(rod_.q);
+}
+
 double Simulator::maxPegPenetration() const
 {
     return contact_.maxPegPenetration(rod_.q);
+}
+
+int Simulator::activeFrictionContacts() const
+{
+    return contact_.numActiveFrictionContacts();
 }

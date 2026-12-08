@@ -27,9 +27,24 @@ struct ContactScene
 {
     std::vector<Peg> pegs;
     BoardPlane board;
-    double stiffness = 5e6;  // penalty stiffness per unit cable length [N / m^2]
+    double stiffness = 5e6;      // penalty stiffness per unit cable length [N / m^2]
+    double pegFriction = 0.0;    // Coulomb friction coefficient mu against pegs
+    double boardFriction = 0.0;  // Coulomb friction coefficient mu against board
+    double frictionEpsV = 1e-3;  // velocity regularization threshold [m/s]
 
     bool empty() const { return pegs.empty() && !board.enabled; }
+    bool hasFriction() const { return pegFriction > 0.0 || boardFriction > 0.0; }
+};
+
+// Lagged contact snapshot frozen at the start of a time step for regularized Coulomb friction.
+struct FrictionContact
+{
+    int nodeA = 0;
+    int nodeB = -1;               // -1 for single-node contact (board); >= 0 for segment [nodeA, nodeB]
+    double t = 0.0;               // interpolation weight on nodeB: p(q) = (1 - t) * xA + t * xB
+    Vec3 pRef = Vec3::Zero();     // contact point at start of step
+    Vec3 normal = Vec3::UnitZ();  // unit outward contact normal
+    double muLambda = 0.0;        // mu * lagged normal force [N]
 };
 
 namespace contact
@@ -96,8 +111,8 @@ T nodeBoardPenalty(const Eigen::Vector3<T>& x, double boardZ, double cableRadius
 
 }  // namespace contact
 
-// Total contact penalty energy for a rod against all pegs and optional board plane.
-// Differentiated with TinyAD so contact gradients and Hessians are exact.
+// Total contact penalty energy + lagged regularized Coulomb friction for a rod
+// against all pegs and optional board plane.
 class ContactEnergy
 {
 public:
@@ -113,6 +128,16 @@ public:
     void evalWithHessian(const VecX& q, double& energy, VecX& gradient, SparseMat& hessian,
                          bool projectHessian = true) const;
 
+    // Snapshot active contacts at q (start of step) to build the lagged Coulomb friction potential.
+    void updateFrictionState(const VecX& q, double dt);
+
+    bool hasActiveFriction() const { return !frictionContacts_.empty(); }
+    int numActiveFrictionContacts() const { return static_cast<int>(frictionContacts_.size()); }
+
+    double frictionValue(const VecX& q) const;
+    void evalFrictionWithGradient(const VecX& q, double& energy, VecX& gradient) const;
+    void evalFrictionWithHessian(const VecX& q, double& energy, VecX& gradient, SparseMat& hessian) const;
+
     // Maximum penetration across all edges and pegs in meters (>= 0).
     double maxPegPenetration(const VecX& q) const;
 
@@ -120,4 +145,6 @@ private:
     const Rod& rod_;
     ContactScene scene_;
     TinyAD::ScalarFunction<kDofsPerNode, double, Eigen::Index> function_;
+    std::vector<FrictionContact> frictionContacts_;
+    double frictionEpsU_ = 1e-6;
 };
