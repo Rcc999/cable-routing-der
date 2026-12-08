@@ -15,16 +15,38 @@ T stretch(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, double restLen
     return 0.5 * stretchStiffness * strain * strain * restLength;
 }
 
-// Bending at interior node b, between edges a->b and b->c:
-// Exact for a circular cross-section that is straight at rest.
+// Bending at interior node b, between edges a->b (angle theta0) and b->c (angle theta1),
+// comparing material curvature components against restCurvature in the material frames
+// (Bergou et al. 2008 Eq. 11; Bergou et al. 2010 Eq. 5).
+// Reduces identically to B / (2 l_i) * |kb|^2 when restCurvature == 0.
 template <typename T>
-T bend(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, const Eigen::Vector3<T>& c, double nodeLength,
-       double bendStiffness)
+T bend(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, const Eigen::Vector3<T>& c, const T& theta0,
+       const T& theta1, const Vec3& t0Prev, const Vec3& t1Prev, const Vec3& u0Prev, const Vec3& u1Prev,
+       const Vec2& restCurvature, double nodeLength, double bendStiffness)
 {
     const Eigen::Vector3<T> t0 = (b - a).normalized();
     const Eigen::Vector3<T> t1 = (c - b).normalized();
     const Eigen::Vector3<T> kb = 2.0 * t0.cross(t1) / (1.0 + t0.dot(t1));
-    return bendStiffness / (2.0 * nodeLength) * kb.squaredNorm();
+
+    if (restCurvature.squaredNorm() == 0.0)
+        return bendStiffness / (2.0 * nodeLength) * kb.squaredNorm();
+
+    const Eigen::Vector3<T> u0 =
+        frames::parallelTransport<T>(frames::toVec3<T>(u0Prev), frames::toVec3<T>(t0Prev), t0);
+    const Eigen::Vector3<T> u1 =
+        frames::parallelTransport<T>(frames::toVec3<T>(u1Prev), frames::toVec3<T>(t1Prev), t1);
+
+    const Eigen::Vector3<T> m1_0 = frames::materialDirector<T>(u0, t0, theta0);
+    const Eigen::Vector3<T> m2_0 = t0.cross(m1_0);
+    const Eigen::Vector3<T> m1_1 = frames::materialDirector<T>(u1, t1, theta1);
+    const Eigen::Vector3<T> m2_1 = t1.cross(m1_1);
+
+    const T d0_1 = kb.dot(m2_0) - T(restCurvature.x());
+    const T d0_2 = -kb.dot(m1_0) - T(restCurvature.y());
+    const T d1_1 = kb.dot(m2_1) - T(restCurvature.x());
+    const T d1_2 = -kb.dot(m1_1) - T(restCurvature.y());
+
+    return bendStiffness / (4.0 * nodeLength) * (d0_1 * d0_1 + d0_2 * d0_2 + d1_1 * d1_1 + d1_2 * d1_2);
 }
 
 // Twisting at interior node b, between edges a->b (angle theta0) and b->c (angle theta1),

@@ -3,6 +3,7 @@
 #include "BoundaryConditions.h"
 #include "Contact.h"
 #include "Gripper.h"
+#include "Plasticity.h"
 #include "Rod.h"
 #include "RodEnergy.h"
 
@@ -58,6 +59,7 @@ public:
     double timeStep = 1.0 / 60.0;
     Vec3 gravity = Vec3(0, 0, -9.81);
     NewtonSettings newton;
+    PlasticityParams plasticity;
 
 private:
     // Gravity force per unknown: node mass * gravity for x, y, z; 0 for theta.

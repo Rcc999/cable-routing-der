@@ -132,6 +132,7 @@ void Simulator::step()
     rod_.v = (q - qPrev) / h;
     rod_.q = q;
     rod_.updateFrames();
+    plasticity::updateRestCurvature(rod_, plasticity, h);
     time_ = nextTime;
 }
 

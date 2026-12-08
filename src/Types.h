@@ -14,6 +14,7 @@ using Vec3 = Eigen::Vector3d;
 using Vec4 = Eigen::Vector4d;
 using Mat3 = Eigen::Matrix3d;
 using VecX = Eigen::VectorXd;
+using MatX2 = Eigen::Matrix<double, Eigen::Dynamic, 2, Eigen::RowMajor>;
 using MatX3 = Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>;
 using SparseMat = Eigen::SparseMatrix<double>;
 using Triplet = Eigen::Triplet<double>;

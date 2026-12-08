@@ -21,15 +21,23 @@ RodEnergy::RodEnergy(const Rod& rod)
         return energy::stretch<T>(a, b, r->restEdgeLength(static_cast<int>(e)), r->material().stretchStiffness());
     });
 
-    // Bending: one element per interior node i = 1 .. N-2 using nodes i-1, i, i+1.
+    // Bending: one element per interior node i = 1 .. N-2 using nodes i-1, i, i+1
+    // (positions plus theta of edges i-1 and i when rest curvature is non-zero).
     function_.add_elements<3>(TinyAD::range(rod.numNodes() - 2), [r](auto& element) -> TINYAD_SCALAR_TYPE(element)
     {
         using T = TINYAD_SCALAR_TYPE(element);
-        const Eigen::Index i = element.handle + 1;
-        const Eigen::Vector3<T> a = element.variables(i - 1).template head<3>();
-        const Eigen::Vector3<T> b = element.variables(i).template head<3>();
-        const Eigen::Vector3<T> c = element.variables(i + 1).template head<3>();
-        return energy::bend<T>(a, b, c, r->nodeLength(static_cast<int>(i)), r->material().bendStiffness());
+        const int i = static_cast<int>(element.handle) + 1;
+        const auto vPrev = element.variables(i - 1);
+        const auto vCurr = element.variables(i);
+        const auto vNext = element.variables(i + 1);
+        const Eigen::Vector3<T> a = vPrev.template head<3>();
+        const Eigen::Vector3<T> b = vCurr.template head<3>();
+        const Eigen::Vector3<T> c = vNext.template head<3>();
+        const T theta0 = vPrev[3];
+        const T theta1 = vCurr[3];
+        return energy::bend<T>(a, b, c, theta0, theta1, r->refTangent(i - 1), r->refTangent(i),
+                               r->refDirector(i - 1), r->refDirector(i), r->restCurvature(i), r->nodeLength(i),
+                               r->material().bendStiffness());
     });
 
     // Twisting: one element per interior node i = 1 .. N-2 using nodes i-1, i, i+1
@@ -79,7 +87,9 @@ double RodEnergy::bendValue(const VecX& q) const
         const Vec3 a = q.segment<3>(Rod::dofX(i - 1));
         const Vec3 b = q.segment<3>(Rod::dofX(i));
         const Vec3 c = q.segment<3>(Rod::dofX(i + 1));
-        sum += energy::bend<double>(a, b, c, rod_.nodeLength(i), B);
+        sum += energy::bend<double>(a, b, c, q[Rod::dofTheta(i - 1)], q[Rod::dofTheta(i)], rod_.refTangent(i - 1),
+                                    rod_.refTangent(i), rod_.refDirector(i - 1), rod_.refDirector(i),
+                                    rod_.restCurvature(i), rod_.nodeLength(i), B);
     }
     return sum;
 }
