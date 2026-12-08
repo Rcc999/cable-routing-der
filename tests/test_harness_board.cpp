@@ -1,6 +1,8 @@
 // Harness board, run start to end for the three materials:
 //  - the simulation is sound: every step converges, the cable barely stretches and stays out
 //    of pegs AND clip (< 5 % of its radius) at all times, also while it whips around,
+//  - the cable is fed properly: it never leaves the feed guide, and its free end visibly bends
+//    on the way to the first peg instead of swinging around like a stick,
 //  - the routing works: the cable passes the pegs on alternating sides and touches each one,
 //    lies in the clip over its full length, and is still there after the grippers let go,
 //  - the materials differ: once the fixtures retract, the elastic cable straightens, the
@@ -26,6 +28,8 @@ struct Result
     double maxPegPen = 0.0;   // in cable radii
     double maxClipPen = 0.0;  // in cable radii
     double maxStrain = 0.0;
+    double minInGuide = 1.0;        // fraction of the feed guide that holds the cable, over all steps
+    double leadInBow = 0.0;         // sideways distance from a straight line before the first peg [m]
     int pegsPassed = 0;             // on the correct side and touching, before the fixtures retract
     double seatedHeld = 0.0;        // before the grippers open
     double seatedReleased = 0.0;    // before the fixtures retract
@@ -61,6 +65,16 @@ int countPassedPegs(const Simulator& sim)
     return passed;
 }
 
+// Largest distance of a node from the straight line between the cable ends.
+double bow(const Rod& rod)
+{
+    const Vec3 a = rod.position(0), u = (rod.position(rod.numNodes() - 1) - a).normalized();
+    double largest = 0.0;
+    for (int i = 0; i < rod.numNodes(); ++i)
+        largest = std::max(largest, (rod.position(i) - a).cross(u).norm());
+    return largest;
+}
+
 Result run(PlasticityPreset preset)
 {
     SceneSettings settings = harnessSettings();
@@ -71,6 +85,7 @@ Result run(PlasticityPreset preset)
 
     Result result;
     MatX3 routed;
+    bool reachedPeg = false;
     for (int s = 1; s <= stepAt(kHarnessTimeline.end); ++s)
     {
         sim->step();
@@ -79,6 +94,14 @@ Result run(PlasticityPreset preset)
         result.maxPegPen = std::max(result.maxPegPen, sim->maxPegPenetration() / r);
         result.maxClipPen = std::max(result.maxClipPen, sim->maxClipPenetration() / r);
         result.maxStrain = std::max(result.maxStrain, sim->rod().edgeStrains().cwiseAbs().maxCoeff());
+        result.minInGuide = std::min(result.minInGuide, sim->clipSeatedFraction(1));
+
+        const Peg& first = sim->contactScene().pegs.front();
+        for (int e = 0; e < sim->rod().numEdges() && !reachedPeg; ++e)
+            reachedPeg = contact::segmentPegDistance<double>(sim->rod().position(e), sim->rod().position(e + 1), first) <
+                         first.radius + r;
+        if (!reachedPeg)
+            result.leadInBow = std::max(result.leadInBow, bow(sim->rod()));
 
         if (s == stepAt(kHarnessTimeline.released) - 1)
         {
@@ -122,6 +145,8 @@ int main()
         check(x.maxPegPen < 0.05, "peg penetration < 5 % of r (max / r)", x.maxPegPen);
         check(x.maxClipPen < 0.05, "clip penetration < 5 % of r (max / r)", x.maxClipPen);
         check(x.maxStrain < 0.02, "strain < 2 % (max)", x.maxStrain);
+        check(x.minInGuide == 1.0, "never leaves the feed guide (min fraction)", x.minInGuide);
+        check(x.leadInBow > 0.03, "bends on the way to the first peg (bow > 30 mm)", x.leadInBow);
         check(x.pegsPassed == 4, "pegs passed on the correct side, in contact", x.pegsPassed);
         check(x.seatedHeld == 1.0, "seated in the clip after the press (fraction)", x.seatedHeld);
         check(x.seatedReleased == 1.0, "still seated after the grippers open (fraction)", x.seatedReleased);

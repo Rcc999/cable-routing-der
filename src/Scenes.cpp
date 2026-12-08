@@ -190,7 +190,7 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
     const double r = settings.material.radius;
     const double pegRadius = 0.016;
 
-    // Board coordinates: the clamp is at the origin, facing +x.
+    // Board coordinates: the cable comes out of the feed guide along +x, through `feed`.
     const auto onBoard = [&](const Vec2& p, double z) -> Vec3 { return boardOffset + Vec3(p.x(), p.y(), z); };
 
     const std::vector<RoutePost> pegs = {
@@ -199,7 +199,7 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
         {Vec2(0.30, 0.035), pegRadius + r, -1},   // over
         {Vec2(0.40, -0.035), pegRadius + r, +1},  // under, leaving along +x
     };
-    const Vec2 clamp(0.0, 0.0);
+    const Vec2 feed(-0.04, 0.0);
     const Vec2 exit = pegs.back().center - Vec2(0.0, pegs.back().radius);  // where the cable leaves the last peg
     const Vec2 tipEnd = exit + Vec2(0.16, 0.0);
 
@@ -228,6 +228,16 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
     clip.wallHeight = 2.0 * r;
     clip.center = onBoard(exit + Vec2(0.105, 0.0), clip.wallRadius);
     contact.clips.push_back(clip);
+
+    // The feed guide is a channel of the same kind, let into the board so that its floor is
+    // level with it. It keeps the incoming cable on its axis, so only the free end has to bend
+    // towards the pegs. It stays when the other fixtures retract.
+    UClip guideChannel = clip;
+    guideChannel.center = onBoard(feed - Vec2(clip.halfLength + clip.wallRadius, 0.0), 0.0);
+    guideChannel.retracts = false;
+    contact.clips.push_back(guideChannel);
+    const Vec2 tailEnd = feed - Vec2(2.0 * (clip.halfLength + clip.wallRadius) + 0.008, 0.0);  // right behind it
+
     const double clipOuterHalfWidth = 0.5 * clip.innerWidth + 2.0 * clip.wallRadius;
     const double zClip = clip.wallRadius + r;  // centerline height of a cable lying in the clip
     const double zHop = 0.024;                 // tip height at which the cable clears the clip walls
@@ -239,33 +249,28 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
     // Cable length a route needs: a little more than a tight string for every radian of wrap,
     // because a cable with bending stiffness curves onto and off a peg gradually.
     const auto neededLength = [](const TautRoute& route) { return route.length() + 1e-3 * route.totalTurn(); };
-    const double length = std::max(neededLength(TautRoute(clamp, tipEnd, pegs)),
-                                   neededLength(TautRoute(clamp, tipWait, pegs)));
+    const double length = (feed - tailEnd).norm() + std::max(neededLength(TautRoute(feed, tipEnd, pegs)),
+                                                             neededLength(TautRoute(feed, tipWait, pegs)));
     const int n = static_cast<int>(std::lround(length / 0.0075)) + 1;
 
-    // It starts straight, with the tip just past the clamp and the tail sticking out behind it.
-    const Vec2 tipStart(0.02, 0.0);
+    // It starts straight, with the tip just past the feed guide and the rest still behind it.
+    const Vec2 tipStart = feed + Vec2(0.03, 0.0);
     const Rod rod =
         Rod::straight(onBoard(tipStart - Vec2(length, 0.0), r), onBoard(tipStart, r), n, settings.material);
 
     Gripper tip(n - 1, n - 2, n - 2, rod.restEdgeLength(n - 2));
     Gripper tail(0, 1, 0, rod.restEdgeLength(0));
 
-    // Given the tip position and the pegs it has passed, put the tail where the cable is just
-    // taut. The tail slides along the clamp axis and stops at the clamp. The tip gripper is
-    // aligned with the last span so that it does not bend the cable.
+    // Given the tip position and the pegs it has passed, let the tail follow along the feed axis
+    // so that just enough cable has come out of the guide. The tip gripper is aligned with the
+    // last span so that it does not bend the cable.
     const auto addWaypoints = [&](double time, const Vec2& tipXY, const std::vector<RoutePost>& passed)
     {
-        double lo = tipStart.x() - 1.5 * length, hi = clamp.x();
-        for (int k = 0; k < 60; ++k)
-        {
-            const double mid = 0.5 * (lo + hi);
-            (neededLength(TautRoute(Vec2(mid, 0.0), tipXY, passed)) > length ? lo : hi) = mid;
-        }
-        const TautRoute route(Vec2(hi, 0.0), tipXY, passed);
+        const TautRoute route(feed, tipXY, passed);
+        const double tailX = std::min(feed.x() + neededLength(route) - length, tailEnd.x());
         const Vec2 back = -route.tangent(route.length());
         tip.addWaypoint({time, onBoard(tipXY, r), Vec3(back.x(), back.y(), 0.0), 0.0});
-        tail.addWaypoint({time, onBoard(Vec2(hi, 0.0), r), Vec3::UnitX(), 0.0});
+        tail.addWaypoint({time, onBoard(Vec2(tailX, 0.0), r), Vec3::UnitX(), 0.0});
     };
     const auto smoothstep = [](double x) { return x * x * (3.0 - 2.0 * x); };
 
@@ -290,7 +295,7 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
     }
 
     // Press: lift the tip, move it sideways over the clip wall, push it down. The tail stays
-    // docked at the clamp for good.
+    // where it is for good: it is the fixed end of the finished harness.
     const int pressSamples = 60;
     for (int i = 1; i <= pressSamples; ++i)
     {
