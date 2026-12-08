@@ -9,9 +9,14 @@ ContactEnergy::ContactEnergy(const Rod& rod, const ContactScene& scene)
 {
     function_.settings.n_threads = 1;
 
-    // Normalize peg axes once.
+    // Normalize peg axes and orthonormalize U-clip frames once.
     for (Peg& peg : scene_.pegs)
         peg.axis.normalize();
+    for (UClip& clip : scene_.clips)
+    {
+        clip.forward.normalize();
+        clip.openDir = (clip.openDir - clip.openDir.dot(clip.forward) * clip.forward).normalized();
+    }
 
     const Rod* r = &rod_;
     const ContactScene* sc = &scene_;
@@ -32,6 +37,25 @@ ContactEnergy::ContactEnergy(const Rod& rod, const ContactScene& scene)
             const Eigen::Vector3<T> b = element.variables(e + 1).template head<3>();
             return contact::segmentPegPenalty<T>(a, b, sc->pegs[p], r->material().radius, r->restEdgeLength(e),
                                                  sc->stiffness);
+        });
+    }
+
+    // Segment-to-U-clip contact elements: one per (edge, clip) pair.
+    if (!scene_.clips.empty())
+    {
+        const int numEdges = rod.numEdges();
+        const int numClips = static_cast<int>(scene_.clips.size());
+        function_.add_elements<2>(TinyAD::range(numEdges * numClips), [r, sc, numClips](auto& element)
+                                  -> TINYAD_SCALAR_TYPE(element)
+        {
+            using T = TINYAD_SCALAR_TYPE(element);
+            const int idx = static_cast<int>(element.handle);
+            const int e = idx / numClips;
+            const int c = idx % numClips;
+            const Eigen::Vector3<T> a = element.variables(e).template head<3>();
+            const Eigen::Vector3<T> b = element.variables(e + 1).template head<3>();
+            return contact::segmentUClipPenalty<T>(a, b, sc->clips[c], r->material().radius, r->restEdgeLength(e),
+                                                   sc->stiffness);
         });
     }
 
@@ -100,6 +124,51 @@ double ContactEnergy::maxPegPenetration(const VecX& q) const
     return maxPen;
 }
 
+double ContactEnergy::maxClipPenetration(const VecX& q) const
+{
+    double maxPen = 0.0;
+    const double r = rod_.material().radius;
+    constexpr double kQuadS[3] = {1.0 / 6.0, 0.5, 5.0 / 6.0};
+
+    for (const UClip& clip : scene_.clips)
+    {
+        const Vec3 fAxis = clip.forward;
+        const Vec3 uAxis = clip.openDir;
+        const Vec3 wAxis = clip.sideDir();
+        const double wWall = 0.5 * clip.innerWidth + clip.wallRadius;
+        const double contactR = clip.wallRadius + r;
+
+        for (int e = 0; e < rod_.numEdges(); ++e)
+        {
+            const Vec3 a = q.segment<3>(Rod::dofX(e));
+            const Vec3 b = q.segment<3>(Rod::dofX(e + 1));
+            for (double s : kQuadS)
+            {
+                const Vec3 p = (1.0 - s) * a + s * b;
+                const Vec3 rel = p - clip.center;
+                const double f = rel.dot(fAxis);
+                const double u = rel.dot(uAxis);
+                const double w = rel.dot(wAxis);
+                const double fC = std::clamp(f, -clip.halfLength, clip.halfLength);
+                const double uC = std::clamp(u, 0.0, clip.height);
+
+                for (double sideSign : {-1.0, 1.0})
+                {
+                    const double d = std::sqrt((f - fC) * (f - fC) + (w - sideSign * wWall) * (w - sideSign * wWall) +
+                                               (u - uC) * (u - uC) + 1e-24);
+                    maxPen = std::max(maxPen, contactR - d);
+                }
+
+                const double wBaseC = std::clamp(w, -wWall, wWall);
+                const double dBase = std::sqrt((f - fC) * (f - fC) + (w - wBaseC) * (w - wBaseC) +
+                                               (u + clip.wallRadius) * (u + clip.wallRadius) + 1e-24);
+                maxPen = std::max(maxPen, contactR - dBase);
+            }
+        }
+    }
+    return maxPen;
+}
+
 void ContactEnergy::updateFrictionState(const VecX& q, double dt)
 {
     frictionContacts_.clear();
@@ -147,6 +216,62 @@ void ContactEnergy::updateFrictionState(const VecX& q, double dt)
                 fc.normal = (qPerp.squaredNorm() > 1e-24) ? Vec3(qPerp / dist) : Vec3::UnitX().eval();
                 fc.muLambda = scene_.pegFriction * lambda;
                 frictionContacts_.push_back(fc);
+            }
+        }
+    }
+
+    // Active segment-to-U-clip friction contacts (matching the 3-point quadrature penalty)
+    if (scene_.clipFriction > 0.0 && !scene_.clips.empty())
+    {
+        constexpr double kQuadS[3] = {1.0 / 6.0, 0.5, 5.0 / 6.0};
+        for (const UClip& clip : scene_.clips)
+        {
+            const Vec3 fAxis = clip.forward;
+            const Vec3 uAxis = clip.openDir;
+            const Vec3 wAxis = clip.sideDir();
+            const double wWall = 0.5 * clip.innerWidth + clip.wallRadius;
+            const double contactR = clip.wallRadius + r;
+
+            for (int e = 0; e < rod_.numEdges(); ++e)
+            {
+                const Vec3 a = q.segment<3>(Rod::dofX(e));
+                const Vec3 b = q.segment<3>(Rod::dofX(e + 1));
+                const double wLen = rod_.restEdgeLength(e) / 3.0;
+
+                for (double s : kQuadS)
+                {
+                    const Vec3 p = (1.0 - s) * a + s * b;
+                    const Vec3 rel = p - clip.center;
+                    const double f = rel.dot(fAxis);
+                    const double u = rel.dot(uAxis);
+                    const double w = rel.dot(wAxis);
+                    const double fC = std::clamp(f, -clip.halfLength, clip.halfLength);
+                    const double uC = std::clamp(u, 0.0, clip.height);
+
+                    auto pushPlateContact = [&](double df, double dw, double du)
+                    {
+                        const double dist = std::sqrt(df * df + dw * dw + du * du + 1e-24);
+                        const double pen = contactR - dist;
+                        if (pen <= 0.0)
+                            return;
+                        const Vec3 nVec = df * fAxis + dw * wAxis + du * uAxis;
+                        const Vec3 normal = (nVec.squaredNorm() > 1e-24) ? Vec3(nVec / dist) : uAxis;
+                        FrictionContact fc;
+                        fc.nodeA = e;
+                        fc.nodeB = e + 1;
+                        fc.t = s;
+                        fc.pRef = p;
+                        fc.normal = normal;
+                        fc.muLambda = scene_.clipFriction * scene_.stiffness * wLen * pen;
+                        frictionContacts_.push_back(fc);
+                    };
+
+                    for (double sideSign : {-1.0, 1.0})
+                        pushPlateContact(f - fC, w - sideSign * wWall, u - uC);
+
+                    const double wBaseC = std::clamp(w, -wWall, wWall);
+                    pushPlateContact(f - fC, w - wBaseC, u + clip.wallRadius);
+                }
             }
         }
     }

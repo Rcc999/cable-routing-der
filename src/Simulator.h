@@ -56,6 +56,7 @@ public:
     double contactEnergy() const;
     double frictionEnergy() const;
     double maxPegPenetration() const;
+    double maxClipPenetration() const;
     int activeFrictionContacts() const;
 
     double timeStep = 1.0 / 60.0;

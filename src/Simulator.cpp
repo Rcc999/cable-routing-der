@@ -210,6 +210,11 @@ double Simulator::maxPegPenetration() const
     return contact_.maxPegPenetration(rod_.q);
 }
 
+double Simulator::maxClipPenetration() const
+{
+    return contact_.maxClipPenetration(rod_.q);
+}
+
 int Simulator::activeFrictionContacts() const
 {
     return contact_.numActiveFrictionContacts();
