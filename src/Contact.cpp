@@ -5,7 +5,8 @@
 namespace contact
 {
 
-ClipGeometry::ClipGeometry(const UClip& clip) : center(clip.center), wallRadius(clip.wallRadius)
+ClipGeometry::ClipGeometry(const UClip& clip)
+    : center(clip.center), wallRadius(clip.wallRadius), retracts(clip.retracts)
 {
     const Vec3 f = clip.forward.normalized();
     const Vec3 u = (clip.openDir - clip.openDir.dot(f) * f).normalized();
@@ -107,12 +108,12 @@ ContactEnergy::ContactEnergy(const Rod& rod, const ContactScene& scene)
             const double length = r->restEdgeLength(e);
 
             T energy(0.0);
-            if (!*active)
-                return energy;
-            for (const Peg& peg : sc->pegs)
-                energy += contact::segmentPegPenalty<T>(a, b, peg, radius, length, sc->stiffness);
+            if (*active)
+                for (const Peg& peg : sc->pegs)
+                    energy += contact::segmentPegPenalty<T>(a, b, peg, radius, length, sc->stiffness);
             for (const contact::ClipGeometry& clip : *clips)
-                energy += contact::segmentClipPenalty<T>(a, b, clip, radius, length, sc->stiffness);
+                if (*active || !clip.retracts)
+                    energy += contact::segmentClipPenalty<T>(a, b, clip, radius, length, sc->stiffness);
             return energy;
         });
     }
@@ -167,9 +168,6 @@ void ContactEnergy::evalWithHessian(const VecX& q, double& energy, VecX& gradien
 
 double ContactEnergy::collisionFreeStep(const VecX& q, const VecX& dq) const
 {
-    if (!fixturesActive_)
-        return 1.0;
-
     double alpha = 1.0;
     for (int e = 0; e < rod_.numEdges(); ++e)
     {
@@ -183,13 +181,15 @@ double ContactEnergy::collisionFreeStep(const VecX& q, const VecX& dq) const
 
         for (const Peg& peg : scene_.pegs)
         {
+            if (!fixturesActive_)
+                break;
             const auto gap = [&](double s)
             { return contact::segmentPegDistance<double>(a + s * da, b + s * db, peg) - peg.radius; };
             alpha = contact::advance(gap, travel, alpha);
         }
         for (const contact::ClipGeometry& clip : clipGeometry_)
         {
-            if (!contact::nearClip(a, b, clip, travel))
+            if (!isActive(clip) || !contact::nearClip(a, b, clip, travel))
                 continue;
             const Vec3 aL = clip.toLocal(a), bL = clip.toLocal(b);
             const Vec3 daL = clip.axes * da, dbL = clip.axes * db;
@@ -207,12 +207,11 @@ double ContactEnergy::collisionFreeStep(const VecX& q, const VecX& dq) const
 double ContactEnergy::maxClipPenetration(const VecX& q) const
 {
     double maxPen = 0.0;
-    if (!fixturesActive_)
-        return maxPen;
-
     const double r = rod_.material().radius;
     for (const contact::ClipGeometry& clip : clipGeometry_)
     {
+        if (!isActive(clip))
+            continue;
         for (int e = 0; e < rod_.numEdges(); ++e)
         {
             const Vec3 a = q.segment<3>(Rod::dofX(e));
@@ -325,10 +324,12 @@ void ContactEnergy::updateFrictionState(const VecX& q, double dt)
     }
 
     // Active segment-to-clip friction contacts, at the same samples as the penalty
-    if (fixturesActive_ && scene_.clipFriction > 0.0)
+    if (scene_.clipFriction > 0.0)
     {
         for (const contact::ClipGeometry& clip : clipGeometry_)
         {
+            if (!isActive(clip))
+                continue;
             for (int e = 0; e < rod_.numEdges(); ++e)
             {
                 const Vec3 a = q.segment<3>(Rod::dofX(e));

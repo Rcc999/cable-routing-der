@@ -258,21 +258,25 @@ private:
 
         const Mat3 I = Mat3::Identity();
         // Thick enough for the pegs to sink into it without coming out underneath.
-        addBox("board" + tag, offset + Vec3(0.025, -0.01, -0.017), Vec3(0.775, 0.1, 0.017), I, {0.90, 0.91, 0.92});
-        addBox("clamp" + tag, offset + Vec3(0.0, 0.0, 0.5 * r), Vec3(0.009, 0.012, 2.5 * r), I, {0.25, 0.27, 0.30});
+        addBox("board" + tag, offset + Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), I, {0.90, 0.91, 0.92});
 
         const ContactScene& scene = board.sim->contactScene();
         for (size_t k = 0; k < scene.pegs.size(); ++k)
             board.fixtures.push_back({addPeg("peg " + std::to_string(k + 1) + tag, scene.pegs[k]),
                                       scene.pegs[k].center.z() + scene.pegs[k].halfHeight});
-        const contact::ClipGeometry clip(scene.clips.front());
-        for (size_t k = 0; k < clip.plates.size(); ++k)
+        for (const UClip& uclip : scene.clips)
         {
-            const Vec3 center = clip.center + clip.axes.transpose() * clip.plates[k].center;
-            const Vec3 half = clip.plates[k].half + Vec3::Constant(clip.wallRadius);
-            board.fixtures.push_back({addBox("clip " + std::to_string(k + 1) + tag, center, half, clip.axes,
-                                             {0.55, 0.60, 0.66}),
-                                      center.z() + half.z()});
+            const contact::ClipGeometry clip(uclip);
+            const std::string name = clip.retracts ? "clip " : "feed guide ";
+            const glm::vec3 color = clip.retracts ? glm::vec3(0.55, 0.60, 0.66) : glm::vec3(0.25, 0.27, 0.30);
+            for (size_t k = 0; k < clip.plates.size(); ++k)
+            {
+                const Vec3 center = clip.center + clip.axes.transpose() * clip.plates[k].center;
+                const Vec3 half = clip.plates[k].half + Vec3::Constant(clip.wallRadius);
+                auto* plate = addBox(name + std::to_string(k + 1) + tag, center, half, clip.axes, color);
+                if (clip.retracts)
+                    board.fixtures.push_back({plate, center.z() + half.z()});
+            }
         }
 
         for (int side = 0; side < 2; ++side)

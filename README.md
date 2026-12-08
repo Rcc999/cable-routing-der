@@ -75,7 +75,7 @@ material. Phases (`kHarnessTimeline` in `Scenes.h`):
 
 | Until | What happens |
 |---|---|
-| 5.0 s | the tip gripper threads the cable around four pegs on alternating sides; the tail gripper follows and docks at the clamp |
+| 5.0 s | the tip gripper threads the cable around four pegs on alternating sides; the tail gripper feeds the cable through the dark guide on the left, so only the part in front of it bends |
 | 6.2 s | the tip is lifted over the clip wall and pressed down into the U-clip |
 | 7.3 s | hold, then the tip gripper opens |
 | 8.4 s | pegs and clip alone hold the cable |

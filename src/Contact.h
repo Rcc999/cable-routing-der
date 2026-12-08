@@ -41,6 +41,7 @@ struct UClip
     double innerWidth = 0.003;     // clear gap between the walls [m]
     double wallHeight = 0.006;     // straight part of the walls above the floor [m]
     double wallRadius = 0.0015;    // half the plate thickness [m]
+    bool retracts = true;          // disappears at ContactScene::fixtureRetractTime
 
     Vec3 sideDir() const { return openDir.cross(forward).normalized(); }
 };
@@ -56,7 +57,8 @@ struct ContactScene
     double boardFriction = 0.0;  // Coulomb friction coefficient mu against board
     double frictionEpsV = 1e-3;  // velocity regularization threshold [m/s]
 
-    // Pegs and clips retract into the board at this time, leaving the cable lying free on it.
+    // Pegs and clips (unless marked otherwise) retract into the board at this time, leaving the
+    // cable lying free on it.
     double fixtureRetractTime = std::numeric_limits<double>::infinity();
 
     bool empty() const { return pegs.empty() && clips.empty() && !board.enabled; }
@@ -170,6 +172,7 @@ struct ClipGeometry
     std::array<Plate, 3> plates;  // floor, wall on -side, wall on +side
     double wallRadius;
     double boundingRadius;  // sphere around `center` enclosing the solid clip
+    bool retracts;
 };
 
 // Vector from the closest point of the plate's mid-surface to x (both in clip coordinates).
@@ -265,7 +268,7 @@ public:
     void evalWithHessian(const VecX& q, double& energy, VecX& gradient, SparseMat& hessian,
                          bool projectHessian = true) const;
 
-    // Pegs and clips only act before scene().fixtureRetractTime.
+    // Pegs and retracting clips only act before scene().fixtureRetractTime.
     void setTime(double time) { fixturesActive_ = time < scene_.fixtureRetractTime; }
     bool fixturesActive() const { return fixturesActive_; }
 
@@ -299,6 +302,7 @@ private:
     ContactScene scene_;
     std::vector<contact::ClipGeometry> clipGeometry_;
     bool fixturesActive_ = true;
+    bool isActive(const contact::ClipGeometry& clip) const { return fixturesActive_ || !clip.retracts; }
     TinyAD::ScalarFunction<kDofsPerNode, double, Eigen::Index> function_;
     std::vector<FrictionContact> frictionContacts_;
     double frictionEpsU_ = 1e-6;

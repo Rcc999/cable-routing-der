@@ -42,9 +42,9 @@ std::unique_ptr<Simulator> makeTwistBuckling(const SceneSettings& settings);
 std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings);
 
 // Harness board: the cable is threaded in a slalom around four pegs, pressed into a U-clip and
-// let go. Two scripted grippers do the work: one leads the tip through the pegs, the other
-// holds the tail and follows just fast enough to keep the cable taut, until the tail docks at
-// the fixed clamp. At the end the pegs and the clip retract, which shows how much of the
+// let go. The cable comes out of a fixed feed guide. Two scripted grippers do the work: one
+// leads the tip through the pegs, the other holds the tail and feeds just enough cable through
+// the guide (clip 1; the U-clip is clip 0). At the end the pegs and the clip retract, which shows how much of the
 // routed shape each material keeps.
 std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
 
