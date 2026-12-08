@@ -1,7 +1,23 @@
 #include "Scenes.h"
 
+#include "TautRoute.h"
+
+#include <algorithm>
 #include <cmath>
 #include <numbers>
+
+namespace
+{
+
+PlasticityParams plasticityFor(const SceneSettings& settings)
+{
+    PlasticityParams params = makePlasticityPreset(settings.plasticityPreset);
+    if (settings.plasticityPreset == PlasticityPreset::SemiPlastic)
+        params.yieldCurvature = settings.semiPlasticYield;
+    return params;
+}
+
+}  // namespace
 
 std::unique_ptr<Simulator> makeHangingChain(const SceneSettings& settings)
 {
@@ -156,6 +172,150 @@ std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings)
 
     auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripper});
     sim->timeStep = 1.0 / 60.0;
-    sim->plasticity = makePlasticityPreset(settings.plasticityPreset);
+    sim->plasticity = plasticityFor(settings);
+    return sim;
+}
+
+SceneSettings harnessSettings()
+{
+    SceneSettings settings;
+    settings.material.radius = 2.5e-3;
+    settings.material.youngsModulus = 2e7;
+    settings.semiPlasticYield = 20.0;  // the pegs bend the cable to 54 1/m; this keeps about half
+    return settings;
+}
+
+std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const Vec3& boardOffset)
+{
+    const double r = settings.material.radius;
+    const double pegRadius = 0.016;
+
+    // Board coordinates: the clamp is at the origin, facing +x.
+    const auto onBoard = [&](const Vec2& p, double z) -> Vec3 { return boardOffset + Vec3(p.x(), p.y(), z); };
+
+    const std::vector<RoutePost> pegs = {
+        {Vec2(0.10, 0.035), pegRadius + r, -1},   // over
+        {Vec2(0.20, -0.035), pegRadius + r, +1},  // under
+        {Vec2(0.30, 0.035), pegRadius + r, -1},   // over
+        {Vec2(0.40, -0.035), pegRadius + r, +1},  // under, leaving along +x
+    };
+    const Vec2 clamp(0.0, 0.0);
+    const Vec2 exit = pegs.back().center - Vec2(0.0, pegs.back().radius);  // where the cable leaves the last peg
+    const Vec2 tipEnd = exit + Vec2(0.16, 0.0);
+
+    ContactScene contact;
+    contact.board.enabled = true;
+    contact.board.z = boardOffset.z();
+    contact.stiffness = 0.4 * settings.material.youngsModulus;  // same penetration for any cable
+    contact.pegFriction = settings.pegFriction;
+    contact.clipFriction = settings.clipFriction;
+    contact.boardFriction = settings.boardFriction;
+    contact.fixtureRetractTime = kHarnessTimeline.retracted;
+    for (const RoutePost& post : pegs)
+    {
+        Peg peg;
+        peg.center = onBoard(post.center, 0.015);
+        peg.radius = pegRadius;
+        peg.halfHeight = 0.015;
+        contact.pegs.push_back(peg);
+    }
+
+    // The clip stands on the board behind the last peg and opens upwards: its walls take the
+    // sideways push of the cable trying to straighten. Its floor is raised by a plate radius.
+    UClip clip;
+    clip.innerWidth = 2.0 * r + 0.0015;
+    clip.wallHeight = 2.0 * r;
+    clip.center = onBoard(exit + Vec2(0.105, 0.0), clip.wallRadius);
+    contact.clips.push_back(clip);
+    const double clipOuterHalfWidth = 0.5 * clip.innerWidth + 2.0 * clip.wallRadius;
+    const double zClip = clip.wallRadius + r;  // centerline height of a cable lying in the clip
+    const double zHop = 0.024;                 // tip height at which the cable clears the clip walls
+
+    // Before the press the tip waits on the board beside the clip.
+    const Vec2 clipEntry = exit + Vec2(0.105 - clip.halfLength, clipOuterHalfWidth);
+    const Vec2 tipWait = tipEnd + Vec2(0.0, 0.020);
+
+    // Cable length a route needs: a little more than a tight string for every radian of wrap,
+    // because a cable with bending stiffness curves onto and off a peg gradually.
+    const auto neededLength = [](const TautRoute& route) { return route.length() + 1e-3 * route.totalTurn(); };
+    const double length = std::max(neededLength(TautRoute(clamp, tipEnd, pegs)),
+                                   neededLength(TautRoute(clamp, tipWait, pegs)));
+    const int n = static_cast<int>(std::lround(length / 0.0075)) + 1;
+
+    // It starts straight, with the tip just past the clamp and the tail sticking out behind it.
+    const Vec2 tipStart(0.02, 0.0);
+    const Rod rod =
+        Rod::straight(onBoard(tipStart - Vec2(length, 0.0), r), onBoard(tipStart, r), n, settings.material);
+
+    Gripper tip(n - 1, n - 2, n - 2, rod.restEdgeLength(n - 2));
+    Gripper tail(0, 1, 0, rod.restEdgeLength(0));
+
+    // Given the tip position and the pegs it has passed, put the tail where the cable is just
+    // taut. The tail slides along the clamp axis and stops at the clamp. The tip gripper is
+    // aligned with the last span so that it does not bend the cable.
+    const auto addWaypoints = [&](double time, const Vec2& tipXY, const std::vector<RoutePost>& passed)
+    {
+        double lo = tipStart.x() - 1.5 * length, hi = clamp.x();
+        for (int k = 0; k < 60; ++k)
+        {
+            const double mid = 0.5 * (lo + hi);
+            (neededLength(TautRoute(Vec2(mid, 0.0), tipXY, passed)) > length ? lo : hi) = mid;
+        }
+        const TautRoute route(Vec2(hi, 0.0), tipXY, passed);
+        const Vec2 back = -route.tangent(route.length());
+        tip.addWaypoint({time, onBoard(tipXY, r), Vec3(back.x(), back.y(), 0.0), 0.0});
+        tail.addWaypoint({time, onBoard(Vec2(hi, 0.0), r), Vec3::UnitX(), 0.0});
+    };
+    const auto smoothstep = [](double x) { return x * x * (3.0 - 2.0 * x); };
+
+    // Thread the pegs. The tip follows the same slalom as the cable, but further out so that the
+    // gripper itself clears the pegs, and then passes beside the clip.
+    std::vector<RoutePost> guidePosts = pegs;
+    for (RoutePost& post : guidePosts)
+        post.radius += 0.008;
+    guidePosts.push_back({clipEntry, r + 0.004, -1});
+    const TautRoute guide(tipStart, tipWait, guidePosts);
+
+    const int routeSamples = 300;
+    for (int i = 0; i <= routeSamples; ++i)
+    {
+        const double u = static_cast<double>(i) / routeSamples;
+        const double s = guide.length() * smoothstep(u);
+        std::vector<RoutePost> passed;
+        for (size_t k = 0; k < pegs.size(); ++k)
+            if (s > guide.contactStart(static_cast<int>(k)))
+                passed.push_back(pegs[k]);
+        addWaypoints(u * kHarnessTimeline.routed, guide.point(s), passed);
+    }
+
+    // Press: lift the tip, move it sideways over the clip wall, push it down. The tail stays
+    // docked at the clamp for good.
+    const int pressSamples = 60;
+    for (int i = 1; i <= pressSamples; ++i)
+    {
+        const double u = static_cast<double>(i) / pressSamples;
+        const double up = smoothstep(std::min(u / 0.4, 1.0));
+        const double across = smoothstep(std::clamp((u - 0.25) / 0.4, 0.0, 1.0));
+        const double down = smoothstep(std::clamp((u - 0.6) / 0.4, 0.0, 1.0));
+        const double z = r + up * (zHop - r) + down * (zClip - zHop);
+
+        // Rising by dz along an S-shaped curve takes 0.6 dz^2 / span more cable than lying flat,
+        // so pull the tip back by that much instead of stretching the cable. The gripper stays
+        // level: that lifts the cable over the wall with the least height at the tip, and with
+        // little pull on the last peg, where the cable would otherwise climb and get stuck.
+        const Vec2 target = tipWait + across * (tipEnd - tipWait);
+        const Vec2 back = (exit - target).normalized();
+        const Vec2 xy = target + 0.6 * (z - r) * (z - r) / (target - exit).norm() * back;
+        const double time = kHarnessTimeline.routed + u * (kHarnessTimeline.pressed - kHarnessTimeline.routed);
+        tip.addWaypoint({time, onBoard(xy, z), Vec3(back.x(), back.y(), 0.0), 0.0});
+    }
+    tip.setReleaseTime(kHarnessTimeline.released);
+
+    BoundaryConditions bc(rod.numDofs());
+    tip.apply(0.0, bc);
+    tail.apply(0.0, bc);
+
+    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{tip, tail});
+    sim->plasticity = plasticityFor(settings);
     return sim;
 }

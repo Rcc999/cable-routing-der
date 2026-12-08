@@ -16,8 +16,10 @@ struct SceneSettings
     double pegRadius = 0.02;      // single-peg routing: peg radius [m]
     double wrapDegrees = 210.0;   // single-peg routing: gripper wrap angle around peg [deg]
     double pegFriction = 0.25;    // Coulomb friction mu against pegs
+    double clipFriction = 0.25;   // Coulomb friction mu against U-clips
     double boardFriction = 0.10;  // Coulomb friction mu against board
     PlasticityPreset plasticityPreset = PlasticityPreset::Elastic;
+    double semiPlasticYield = 12.0;  // curvature beyond which the semi-plastic cable yields [1/m]
     bool releaseAfterWrap = false;  // single-peg routing: release gripper after hold to inspect spring-back
 };
 
@@ -37,3 +39,24 @@ std::unique_ptr<Simulator> makeTwistBuckling(const SceneSettings& settings);
 // Single-peg routing: a cable resting on a harness board with one fixed peg.
 // The left end is clamped; a scripted gripper wraps the right end around the peg.
 std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings);
+
+// Harness board: the cable is threaded in a slalom around four pegs, pressed into a U-clip and
+// let go. Two scripted grippers do the work: one leads the tip through the pegs, the other
+// holds the tail and follows just fast enough to keep the cable taut, until the tail docks at
+// the fixed clamp. At the end the pegs and the clip retract, which shows how much of the
+// routed shape each material keeps.
+std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
+
+// Cable and friction the harness scene is tuned for: a 5 mm thick, flexible cable.
+SceneSettings harnessSettings();
+
+// When each phase of the harness scene ends [s].
+struct HarnessTimeline
+{
+    double routed = 5.0;     // tip past the last peg and beside the clip, tail at the clamp
+    double pressed = 6.2;    // cable lifted over the clip wall and pushed down into the clip
+    double released = 7.3;   // the grippers hold the cable until here, then open
+    double retracted = 8.8;  // pegs and clip hold the cable until here, then disappear
+    double end = 11.0;       // the cable has come to rest
+};
+inline constexpr HarnessTimeline kHarnessTimeline;
