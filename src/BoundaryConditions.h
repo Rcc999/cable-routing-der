@@ -18,7 +18,9 @@ public:
     void fixDof(int dof, double value);
     void unfixDof(int dof);
     void fixNodePosition(int node, const Vec3& position);
+    void unfixNodePosition(int node);
     void fixEdgeTheta(int edge, double value);
+    void unfixEdgeTheta(int edge);
 
     // The last node's theta belongs to no edge and must always stay fixed.
     void fixUnusedLastTheta(int numNodes);

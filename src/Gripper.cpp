@@ -58,6 +58,16 @@ void Gripper::apply(double time, BoundaryConditions& bc) const
     if (waypoints_.empty())
         return;
 
+    if (!isActive(time))
+    {
+        bc.unfixNodePosition(node_);
+        if (neighborNode_ >= 0)
+            bc.unfixNodePosition(neighborNode_);
+        if (edge_ >= 0)
+            bc.unfixEdgeTheta(edge_);
+        return;
+    }
+
     const GripperWaypoint wp = evaluate(time);
     bc.fixNodePosition(node_, wp.position);
     if (neighborNode_ >= 0)

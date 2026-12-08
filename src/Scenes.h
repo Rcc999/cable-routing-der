@@ -13,8 +13,12 @@ struct SceneSettings
     bool clamp = true;         // cantilever: also fix node 1 (clamp). false = only node 0 (pin)
     double twistTurns = 3.5;   // twist buckling: total turns applied at the right clamp
     double slackFraction = 0.15;  // twist buckling: axial shortening fraction to trigger loop
-    double pegRadius = 0.02;   // single-peg routing: peg radius [m]
-    double wrapDegrees = 210.0;  // single-peg routing: gripper wrap angle around peg [deg]
+    double pegRadius = 0.02;      // single-peg routing: peg radius [m]
+    double wrapDegrees = 210.0;   // single-peg routing: gripper wrap angle around peg [deg]
+    double pegFriction = 0.25;    // Coulomb friction mu against pegs
+    double boardFriction = 0.10;  // Coulomb friction mu against board
+    PlasticityPreset plasticityPreset = PlasticityPreset::Elastic;
+    bool releaseAfterWrap = false;  // single-peg routing: release gripper after hold to inspect spring-back
 };
 
 // Hanging chain: a straight rod along +x from the origin, node 0 pinned there,

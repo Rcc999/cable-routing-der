@@ -3,6 +3,7 @@
 #include "BoundaryConditions.h"
 #include "Types.h"
 
+#include <limits>
 #include <vector>
 
 // One keyframe along a kinematic gripper trajectory.
@@ -27,10 +28,14 @@ public:
 
     void addWaypoint(const GripperWaypoint& wp);
     void setSmoothstep(bool enabled) { smoothstep_ = enabled; }
+    void setReleaseTime(double time) { releaseTime_ = time; }
+    double releaseTime() const { return releaseTime_; }
+    bool isActive(double time) const { return time < releaseTime_; }
 
     GripperWaypoint evaluate(double time) const;
 
-    // Update BoundaryConditions with the gripper's prescribed DOFs at `time`.
+    // Update BoundaryConditions with the gripper's prescribed DOFs at `time`
+    // (or unfix them once time >= releaseTime).
     void apply(double time, BoundaryConditions& bc) const;
 
     int node() const { return node_; }
@@ -44,5 +49,6 @@ private:
     int edge_ = -1;
     double neighborDistance_ = 0.0;
     bool smoothstep_ = false;
+    double releaseTime_ = std::numeric_limits<double>::infinity();
     std::vector<GripperWaypoint> waypoints_;
 };

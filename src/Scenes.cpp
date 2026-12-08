@@ -96,6 +96,8 @@ std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings)
     contact.board.enabled = true;
     contact.board.z = 0.0;
     contact.stiffness = 5e6;
+    contact.pegFriction = settings.pegFriction;
+    contact.boardFriction = settings.boardFriction;
 
     Peg peg;
     const double xPeg = 0.45 * L;
@@ -143,9 +145,17 @@ std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings)
         const double t = tStart + s * (tEnd - tStart);
         gripper.addWaypoint({t, involutePoint(eased * maxAlpha), Vec3(-1, 0, 0), 0.0});
     }
+    if (settings.releaseAfterWrap)
+    {
+        // Hold briefly after finishing the wrap so plasticity settles, then release.
+        const double tRelease = tEnd + 0.5;
+        gripper.addWaypoint({tRelease, involutePoint(maxAlpha), Vec3(-1, 0, 0), 0.0});
+        gripper.setReleaseTime(tRelease);
+    }
     gripper.apply(0.0, bc);
 
     auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripper});
     sim->timeStep = 1.0 / 60.0;
+    sim->plasticity = makePlasticityPreset(settings.plasticityPreset);
     return sim;
 }
