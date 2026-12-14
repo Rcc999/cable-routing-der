@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -25,12 +27,17 @@ namespace
 {
 
 const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing",
-                            "Harness board", "Overhand knot", "Ring clip"};
+                            "Harness board", "Overhand knot", "Ring clip", "Gripper hand-over",
+                            "Franka arm routing"};
+const char* sceneSlugs[] = {"hanging", "cantilever", "twist", "single_peg",
+                            "harness", "knot", "ring_clip", "handover", "franka"};
 const char* plasticityNames[] = {"Elastic", "Semi-plastic", "Plastic"};
 constexpr int kTwistScene = 2;
 constexpr int kHarnessScene = 4;
 constexpr int kKnotScene = 5;
 constexpr int kRingScene = 6;
+constexpr int kHandoverScene = 7;
+constexpr int kFrankaScene = 8;
 int sceneIndex = kHarnessScene;
 SceneSettings settings;
 std::unique_ptr<Simulator> sim;  // every scene but the harness board, which has its own view
@@ -41,7 +48,15 @@ polyscope::CurveNetworkNodeScalarQuantity* twistColors = nullptr;
 polyscope::CurveNetworkNodeScalarQuantity* restCurvColors = nullptr;
 polyscope::CurveNetworkEdgeVectorQuantity* frameVectors = nullptr;
 polyscope::PointCloud* gripperCloud = nullptr;
+std::vector<std::array<polyscope::SurfaceMesh*, 2>> jawMeshes;
+franka::Vec7 frankaJoints = franka::homeJoints();
+polyscope::CurveNetwork* frankaLinks = nullptr;
+polyscope::PointCloud* frankaJointCloud = nullptr;
+polyscope::SurfaceMesh* frankaHandBody = nullptr;
+std::array<polyscope::SurfaceMesh*, 2> frankaFingers = {nullptr, nullptr};
 bool playing = false;
+bool recordingFrames = false;
+int recordedFrameCount = 0;
 double timeStep = 1.0 / 60.0;
 
 // Build a closed cylinder mesh for a peg.
@@ -124,7 +139,134 @@ void registerRingMesh(const std::string& name, const RingClip& ring, int slices 
 // itself or a thin wire: only the true radius shows that surfaces meet without overlapping.
 bool drawTrueRadius()
 {
-    return sceneIndex == kTwistScene || sceneIndex == kKnotScene || sceneIndex == kRingScene;
+    return sceneIndex == kTwistScene || sceneIndex == kKnotScene || sceneIndex == kRingScene ||
+           sceneIndex == kHandoverScene || sceneIndex == kFrankaScene;
+}
+
+std::vector<Vec3> orientedBoxVerts(const Vec3& center, const Vec3& half, const Mat3& axes)
+{
+    std::vector<Vec3> v;
+    for (double x : {-1.0, 1.0})
+        for (double y : {-1.0, 1.0})
+            for (double z : {-1.0, 1.0})
+                v.push_back(center + axes.transpose() * half.cwiseProduct(Vec3(x, y, z)));
+    return v;
+}
+
+polyscope::SurfaceMesh* addOrientedBox(const std::string& name, const Vec3& center, const Vec3& half, const Mat3& axes,
+                                       const glm::vec3& color)
+{
+    const std::vector<std::array<size_t, 4>> faces = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1},
+                                                      {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+    auto* mesh = polyscope::registerSurfaceMesh(name, orientedBoxVerts(center, half, axes), faces);
+    mesh->setSurfaceColor(color);
+    return mesh;
+}
+
+void updateJawMeshes()
+{
+    if (jawMeshes.size() != sim->grippers().size())
+        return;
+
+    const double t = sim->time();
+    const double r = sim->rod().material().radius;
+    const Vec3 half(0.005, 0.0015, 0.010);
+
+    for (size_t g = 0; g < sim->grippers().size(); ++g)
+    {
+        if (sceneIndex == kFrankaScene && g == 0)
+        {
+            jawMeshes[g][0]->setEnabled(false);
+            jawMeshes[g][1]->setEnabled(false);
+            continue;
+        }
+        const Gripper& gripper = sim->grippers()[g];
+        double openBefore = 0.0, liftBefore = 0.0;
+        if (std::isfinite(gripper.graspTime()))
+        {
+            const double untilGrasp = std::max(0.0, gripper.graspTime() - t);
+            openBefore = 0.008 * std::min(1.0, untilGrasp / 0.15);
+            liftBefore = 0.15 * std::max(0.0, untilGrasp - 0.15);
+        }
+        double openAfter = 0.0, liftAfter = 0.0;
+        if (std::isfinite(gripper.releaseTime()))
+        {
+            const double sinceRelease = std::max(0.0, t - gripper.releaseTime());
+            openAfter = 0.008 * std::min(1.0, sinceRelease / 0.15);
+            liftAfter = 0.15 * std::max(0.0, sinceRelease - 0.15);
+        }
+        const double open = std::max(openBefore, openAfter);
+        const double lift = std::max(liftBefore, liftAfter);
+
+        const GripperWaypoint at = gripper.evaluate(t);
+        Vec3 tx(at.tangent.x(), at.tangent.y(), 0.0);
+        tx = (tx.squaredNorm() > 1e-12) ? tx.normalized() : Vec3::UnitX();
+        Mat3 axes;
+        axes.row(0) = tx.transpose();
+        axes.row(2) = Vec3::UnitZ().transpose();
+        axes.row(1) = axes.row(2).cross(axes.row(0));
+
+        for (int side = 0; side < 2; ++side)
+        {
+            const Vec3 sideways = (side == 0 ? 1.0 : -1.0) * (r + half.y() + open) * axes.row(1).transpose();
+            const Vec3 up(0.0, 0.0, half.z() - 0.8 * r + lift);
+            jawMeshes[g][side]->updateVertexPositions(orientedBoxVerts(at.position + sideways + up, half, axes));
+            jawMeshes[g][side]->setEnabled(lift < 0.06);
+        }
+    }
+}
+
+void updateFrankaMeshes()
+{
+    if (sceneIndex != kFrankaScene || !frankaLinks || !frankaJointCloud || !frankaHandBody)
+        return;
+
+    const franka::Pose basePose = franka::defaultHarnessBasePose();
+    const FrankaTarget target = frankaTargetAt(*sim, sim->time());
+    frankaJoints = franka::solveIK(target.tcp, frankaJoints, basePose);
+    const auto T = franka::forwardKinematics(frankaJoints, basePose);
+
+    const Vec3 p0 = T[0].block<3, 1>(0, 3);
+    const Vec3 p1 = T[1].block<3, 1>(0, 3);
+    const Vec3 p3 = T[3].block<3, 1>(0, 3);
+    const Vec3 p4 = T[4].block<3, 1>(0, 3);
+    const Vec3 p5 = T[5].block<3, 1>(0, 3);
+    const Vec3 z5 = T[5].block<3, 1>(0, 2);
+    const Vec3 pKnee = p5 - franka::kD5 * z5;
+    const Vec3 p7 = T[7].block<3, 1>(0, 3);
+    const Vec3 p8 = T[8].block<3, 1>(0, 3);
+
+    const std::vector<Vec3> linkNodes = {p0, p1, p3, p4, pKnee, p5, p7, p8};
+    frankaLinks->updateNodePositions(linkNodes);
+    frankaJointCloud->updatePointPositions(std::vector<Vec3>{p1, p4, p5, p7});
+
+    const Vec3 pFlange = T[8].block<3, 1>(0, 3);
+    const Vec3 pTcp = T[9].block<3, 1>(0, 3);
+    const Mat3 RHand = T[9].block<3, 3>(0, 0);
+    const Mat3 axes = RHand.transpose();
+    const Vec3 yHand = RHand.col(1);
+    const Vec3 zHand = RHand.col(2);
+
+    frankaHandBody->updateVertexPositions(orientedBoxVerts(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
+    const double r = sim->rod().material().radius;
+    const Vec3 fHalf(0.0085, 0.0032, 0.027);
+    for (int side = 0; side < 2; ++side)
+    {
+        const double sign = (side == 0) ? 1.0 : -1.0;
+        const Vec3 center = pTcp - 0.023 * zHand + sign * (r + fHalf.y() + target.fingerOpen) * yHand;
+        frankaFingers[side]->updateVertexPositions(orientedBoxVerts(center, fHalf, axes));
+    }
+}
+
+void saveCapturedFrame()
+{
+    if (!recordingFrames)
+        return;
+    const std::filesystem::path dir = std::filesystem::path("output") / "capture" / sceneSlugs[sceneIndex];
+    std::filesystem::create_directories(dir);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "frame_%06d.png", recordedFrameCount++);
+    polyscope::screenshot((dir / buf).string(), false);
 }
 
 // Send current node positions, strains, twists, material directors, and gripper markers to Polyscope.
@@ -135,6 +277,8 @@ void updateCable()
     twistColors->updateData(sim->rod().nodeTwists());
     restCurvColors->updateData(sim->rod().restCurvatureMagnitudes());
     frameVectors->updateData(sim->rod().materialDirectors());
+    updateJawMeshes();
+    updateFrankaMeshes();
 
     if (gripperCloud && !sim->grippers().empty())
     {
@@ -192,20 +336,93 @@ void drawFixtures()
 
     if (cs.board.enabled)
     {
-        const double L = settings.length;
-        const double z0 = cs.board.z;
-        const double t = 0.008;
-        std::vector<Vec3> v = {
-            Vec3(-0.15 * L, -0.35 * L, z0 - t), Vec3(1.15 * L, -0.35 * L, z0 - t),
-            Vec3(1.15 * L, 0.65 * L, z0 - t),   Vec3(-0.15 * L, 0.65 * L, z0 - t),
-            Vec3(-0.15 * L, -0.35 * L, z0),     Vec3(1.15 * L, -0.35 * L, z0),
-            Vec3(1.15 * L, 0.65 * L, z0),       Vec3(-0.15 * L, 0.65 * L, z0)};
-        const std::vector<std::array<size_t, 4>> faces = {
-            {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 4, 7, 3}, {1, 2, 6, 5}};
-        polyscope::registerSurfaceMesh("board", v, faces)->setSurfaceColor({0.82, 0.82, 0.80});
+        if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
+        {
+            addOrientedBox("board", Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), Mat3::Identity(),
+                           {0.90, 0.91, 0.92});
+        }
+        else
+        {
+            const double L = settings.length;
+            const double z0 = cs.board.z;
+            const double t = 0.008;
+            std::vector<Vec3> v = {
+                Vec3(-0.15 * L, -0.35 * L, z0 - t), Vec3(1.15 * L, -0.35 * L, z0 - t),
+                Vec3(1.15 * L, 0.65 * L, z0 - t),   Vec3(-0.15 * L, 0.65 * L, z0 - t),
+                Vec3(-0.15 * L, -0.35 * L, z0),     Vec3(1.15 * L, -0.35 * L, z0),
+                Vec3(1.15 * L, 0.65 * L, z0),       Vec3(-0.15 * L, 0.65 * L, z0)};
+            const std::vector<std::array<size_t, 4>> faces = {
+                {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 4, 7, 3}, {1, 2, 6, 5}};
+            polyscope::registerSurfaceMesh("board", v, faces)->setSurfaceColor({0.82, 0.82, 0.80});
+        }
     }
 
-    if (!sim->grippers().empty())
+    for (size_t c = 0; c < cs.clips.size(); ++c)
+    {
+        const contact::ClipGeometry clip(cs.clips[c]);
+        const std::string prefix = clip.retracts ? "clip_" : "guide_";
+        const glm::vec3 color = clip.retracts ? glm::vec3(0.55, 0.60, 0.66) : glm::vec3(0.25, 0.27, 0.30);
+        for (size_t k = 0; k < clip.plates.size(); ++k)
+        {
+            const Vec3 center = clip.center + clip.axes.transpose() * clip.plates[k].center;
+            const Vec3 half = clip.plates[k].half + Vec3::Constant(clip.wallRadius);
+            addOrientedBox(prefix + std::to_string(c) + "_" + std::to_string(k), center, half, clip.axes, color);
+        }
+    }
+
+    jawMeshes.clear();
+    frankaLinks = nullptr;
+    frankaJointCloud = nullptr;
+    frankaHandBody = nullptr;
+    frankaFingers = {nullptr, nullptr};
+    if (sceneIndex == kFrankaScene)
+    {
+        const franka::Pose basePose = franka::defaultHarnessBasePose();
+        frankaJoints = franka::solveIK(frankaTargetAt(*sim, 0.0).tcp, franka::homeJoints(), basePose,
+                                       franka::homeJoints(), 200);
+        const std::vector<Vec3> initNodes(8, basePose.position);
+        frankaLinks = polyscope::registerCurveNetworkLine("franka_arm", initNodes);
+        frankaLinks->setRadius(0.042, false);
+        frankaLinks->setColor({0.94, 0.95, 0.96});
+        frankaJointCloud = polyscope::registerPointCloud("franka_joints", std::vector<Vec3>(4, basePose.position));
+        frankaJointCloud->setPointRadius(0.056, false);
+        frankaJointCloud->setPointColor({0.14, 0.15, 0.17});
+        frankaHandBody = addOrientedBox("franka_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
+        for (int side = 0; side < 2; ++side)
+            frankaFingers[side] = addOrientedBox("franka_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+                                                 Mat3::Identity(), {0.42, 0.46, 0.52});
+        std::array<polyscope::SurfaceMesh*, 2> dummyPair{};
+        for (int side = 0; side < 2; ++side)
+        {
+            dummyPair[side] = addOrientedBox("tip_hidden_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
+                                             Mat3::Identity(), {0.1, 0.1, 0.1});
+            dummyPair[side]->setEnabled(false);
+        }
+        std::array<polyscope::SurfaceMesh*, 2> tailPair{};
+        for (int side = 0; side < 2; ++side)
+            tailPair[side] = addOrientedBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+                                            Mat3::Identity(), {0.16, 0.17, 0.20});
+        jawMeshes.push_back(dummyPair);
+        jawMeshes.push_back(tailPair);
+    }
+    else if (sceneIndex == kHandoverScene)
+    {
+        const std::array<glm::vec3, 3> jawColors = {
+            glm::vec3(0.10f, 0.50f, 0.82f),  // Arm A (cobalt blue)
+            glm::vec3(0.88f, 0.62f, 0.10f),  // Arm B (gold)
+            glm::vec3(0.16f, 0.17f, 0.20f),  // Tail feeder (charcoal)
+        };
+        const std::array<const char*, 3> jawNames = {"arm_A", "arm_B", "tail"};
+        for (size_t g = 0; g < sim->grippers().size(); ++g)
+        {
+            std::array<polyscope::SurfaceMesh*, 2> pair{};
+            for (int side = 0; side < 2; ++side)
+                pair[side] = addOrientedBox(std::string(jawNames[g % 3]) + "_f" + std::to_string(side), Vec3::Zero(),
+                                            Vec3::Ones(), Mat3::Identity(), jawColors[g % 3]);
+            jawMeshes.push_back(pair);
+        }
+    }
+    else if (!sim->grippers().empty())
     {
         std::vector<Vec3> gripperPos;
         for (const Gripper& g : sim->grippers())
@@ -232,6 +449,8 @@ void resetScene()
 {
     polyscope::removeAllStructures();
     gripperCloud = nullptr;
+    jawMeshes.clear();
+    recordedFrameCount = 0;
     if (sceneIndex == kHarnessScene)
     {
         harness.build(timeStep);
@@ -257,6 +476,12 @@ void resetScene()
         break;
     case kRingScene:
         sim = makeRingClip(settings);
+        break;
+    case kHandoverScene:
+        sim = makeGripperHandover(settings);
+        break;
+    case kFrankaScene:
+        sim = makeFrankaRouting(settings);
         break;
     case 3:
     default:
@@ -330,6 +555,20 @@ void resetScene()
         const glm::vec3 center(0.0f, 0.0f, -0.11f);
         polyscope::view::lookAt(center + glm::vec3(0.12f, -0.34f, 0.08f), center);
     }
+    else if (sceneIndex == kHandoverScene)
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.75f, -0.12f, -0.034f), glm::vec3(0.8f, 0.1f, 0.05f)};
+        polyscope::state::lengthScale = 1.0f;
+        const glm::vec3 center(0.28f, 0.0f, 0.0f);
+        polyscope::view::lookAt(center + 0.65f * glm::vec3(0.0f, -0.45f, 0.9f), center);
+    }
+    else if (sceneIndex == kFrankaScene)
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.35f, -0.25f, -0.05f), glm::vec3(0.75f, 0.65f, 0.75f)};
+        polyscope::state::lengthScale = 1.2f;
+        const glm::vec3 center(0.24f, 0.12f, 0.18f);
+        polyscope::view::lookAt(glm::vec3(0.16f, -0.82f, 0.56f), center);
+    }
     else
     {
         polyscope::state::boundingBox = {glm::vec3(-0.3f * L, -0.2f * L, -1.1f * L),
@@ -351,9 +590,19 @@ void callback()
     if (ImGui::Combo("scene", &sceneIndex, sceneNames, IM_ARRAYSIZE(sceneNames)))
     {
         playing = false;
-        // The ring clip scene needs a softer cable than all others.
-        if (sceneIndex != previousScene && (sceneIndex == kRingScene || previousScene == kRingScene))
-            settings.material = (sceneIndex == kRingScene ? ringClipSettings() : SceneSettings{}).material;
+        // Scenes with custom cable properties switch their material automatically.
+        if (sceneIndex != previousScene)
+        {
+            if (sceneIndex == kRingScene)
+                settings.material = ringClipSettings().material;
+            else if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
+            {
+                settings = harnessSettings();
+                settings.plasticityPreset = PlasticityPreset::SemiPlastic;
+            }
+            else if (previousScene == kRingScene || previousScene == kHandoverScene || previousScene == kFrankaScene)
+                settings.material = SceneSettings{}.material;
+        }
         resetScene();
     }
 
@@ -367,6 +616,9 @@ void callback()
         playing = false;
         resetScene();
     }
+    ImGui::Checkbox("record PNGs (output/capture/)", &recordingFrames);
+    if (recordingFrames)
+        ImGui::Text("captured        %d frames", recordedFrameCount);
 
     const double hMin = 1e-4, hMax = 1.0;
     if (ImGui::SliderScalar("h [s]", ImGuiDataType_Double, &timeStep, &hMin, &hMax, "%.4f",
@@ -383,7 +635,10 @@ void callback()
     {
         harness.settingsPanel();
         if (playing || stepOnce)
+        {
             harness.step();
+            saveCapturedFrame();
+        }
         if (harness.finished())
             playing = false;
         harness.statePanel();
@@ -397,7 +652,8 @@ void callback()
         return;
     }
     ImGui::InputDouble("E [Pa]", &settings.material.youngsModulus, 0.0, 0.0, "%.2e");
-    if (sceneIndex != kKnotScene && sceneIndex != kRingScene)  // these choose their own node spacing
+    if (sceneIndex != kKnotScene && sceneIndex != kRingScene && sceneIndex != kHandoverScene &&
+        sceneIndex != kFrankaScene)
         ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
     if (sceneIndex == 1)
         ImGui::Checkbox("clamp (fix node 1 too)", &settings.clamp);
@@ -407,10 +663,39 @@ void callback()
         const double muMin = 0.0, muMax = 0.5;
         ImGui::SliderScalar("self mu", ImGuiDataType_Double, &settings.selfFriction, &muMin, &muMax, "%.2f");
     }
+    if (sceneIndex == kKnotScene)
+    {
+        if (ImGui::Button("Self-contact ON"))
+        {
+            settings.selfContact = true;
+            playing = false;
+            resetScene();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("OFF (unties)"))
+        {
+            settings.selfContact = false;
+            playing = false;
+            resetScene();
+        }
+    }
     if (sceneIndex == kRingScene)
     {
         const double muMin = 0.0, muMax = 1.0;
         ImGui::SliderScalar("ring mu", ImGuiDataType_Double, &settings.ringFriction, &muMin, &muMax, "%.2f");
+        if (ImGui::Button("Hold (mu=0.5)"))
+        {
+            settings.ringFriction = 0.50;
+            playing = false;
+            resetScene();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Slip (mu=0.1)"))
+        {
+            settings.ringFriction = 0.10;
+            playing = false;
+            resetScene();
+        }
     }
     if (sceneIndex == kTwistScene)
     {
@@ -418,6 +703,33 @@ void callback()
         ImGui::SliderScalar("twist [turns]", ImGuiDataType_Double, &settings.twistTurns, &tMin, &tMax, "%.2f");
         const double sMin = 0.0, sMax = 0.35;
         ImGui::SliderScalar("slack", ImGuiDataType_Double, &settings.slackFraction, &sMin, &sMax, "%.2f");
+        if (ImGui::Button("Default"))
+        {
+            settings.numNodes = 41;
+            settings.twistTurns = 3.5;
+            settings.slackFraction = 0.15;
+            playing = false;
+            resetScene();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("6-turn loop"))
+        {
+            settings.numNodes = 100;
+            settings.twistTurns = 6.0;
+            settings.slackFraction = 0.35;
+            settings.selfContact = true;
+            playing = false;
+            resetScene();
+        }
+    }
+    if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
+    {
+        const double muMin = 0.0, muMax = 0.5;
+        ImGui::SliderScalar("peg mu", ImGuiDataType_Double, &settings.pegFriction, &muMin, &muMax, "%.2f");
+        ImGui::SliderScalar("clip mu", ImGuiDataType_Double, &settings.clipFriction, &muMin, &muMax, "%.2f");
+        int presetIdx = static_cast<int>(settings.plasticityPreset);
+        if (ImGui::Combo("plasticity", &presetIdx, plasticityNames, IM_ARRAYSIZE(plasticityNames)))
+            settings.plasticityPreset = static_cast<PlasticityPreset>(presetIdx);
     }
     if (sceneIndex == 3)
     {
@@ -436,6 +748,10 @@ void callback()
     {
         sim->step();
         updateCable();
+        saveCapturedFrame();
+        if ((sceneIndex == kHandoverScene && sim->time() >= kHandoverTimeline.end) ||
+            (sceneIndex == kFrankaScene && sim->time() >= kFrankaTimeline.end))
+            playing = false;
     }
 
     const StepReport& report = sim->lastReport();
@@ -449,6 +765,42 @@ void callback()
 
     ImGui::SeparatorText("State");
     ImGui::Text("time            %.3f s", sim->time());
+    if (sceneIndex == kHandoverScene)
+    {
+        const double t = sim->time();
+        const char* phase = "Arm A threading Pegs 1 & 2";
+        if (t >= kHandoverTimeline.released)
+            phase = "Released — held by pegs & clip";
+        else if (t >= kHandoverTimeline.pressed)
+            phase = "Arm B holding in U-clip";
+        else if (t >= kHandoverTimeline.routed)
+            phase = "Arm B pressing into U-clip";
+        else if (t >= kHandoverTimeline.releaseA)
+            phase = "Arm B threading Pegs 3 & 4";
+        else if (t >= kHandoverTimeline.graspB)
+            phase = "Hand-over: dual hold (A + B)";
+        else if (t >= kHandoverTimeline.handoverStart)
+            phase = "Hand-over: Arm B approaching tip";
+        ImGui::Text("phase           %s", phase);
+        ImGui::Text("in clip         %.0f %%", 100.0 * sim->clipSeatedFraction(0));
+    }
+    if (sceneIndex == kFrankaScene)
+    {
+        const double t = sim->time();
+        const char* phase = "Panda approaching cable tip";
+        if (t >= kFrankaTimeline.released)
+            phase = "Released — Panda retracting";
+        else if (t >= kFrankaTimeline.pressed)
+            phase = "Panda holding in U-clip";
+        else if (t >= kFrankaTimeline.routed)
+            phase = "Panda pressing into U-clip";
+        else if (t >= kFrankaTimeline.grasp)
+            phase = "Panda threading Pegs 1-4";
+        else if (t >= kFrankaTimeline.descend)
+            phase = "Panda closing fingers on tip";
+        ImGui::Text("phase           %s", phase);
+        ImGui::Text("in clip         %.0f %%", 100.0 * sim->clipSeatedFraction(0));
+    }
     if (sim->time() == 0.0)
         ImGui::Text("Newton          not started");
     else

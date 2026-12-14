@@ -44,6 +44,14 @@ add_executable(cable_sim src/main.cpp)
 target_link_libraries(cable_sim PRIVATE cable_core polyscope)
 
 # ---------------------------------------------------------------------------
+# export_scene: headless simulation exporter for offline Blender rendering
+# ---------------------------------------------------------------------------
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/export_scene.cpp")
+    add_executable(export_scene tools/export_scene.cpp)
+    target_link_libraries(export_scene PRIVATE cable_core)
+endif()
+
+# ---------------------------------------------------------------------------
 # Tests: plain executables that return non-zero on failure. Run with ctest.
 # ---------------------------------------------------------------------------
 if(CABLE_BUILD_TESTS)

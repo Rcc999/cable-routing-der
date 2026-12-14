@@ -53,20 +53,19 @@ GripperWaypoint Gripper::evaluate(double time) const
     return out;
 }
 
-void Gripper::apply(double time, BoundaryConditions& bc) const
+void Gripper::unfix(BoundaryConditions& bc) const
+{
+    bc.unfixNodePosition(node_);
+    if (neighborNode_ >= 0)
+        bc.unfixNodePosition(neighborNode_);
+    if (edge_ >= 0)
+        bc.unfixEdgeTheta(edge_);
+}
+
+void Gripper::fix(double time, BoundaryConditions& bc) const
 {
     if (waypoints_.empty())
         return;
-
-    if (!isActive(time))
-    {
-        bc.unfixNodePosition(node_);
-        if (neighborNode_ >= 0)
-            bc.unfixNodePosition(neighborNode_);
-        if (edge_ >= 0)
-            bc.unfixEdgeTheta(edge_);
-        return;
-    }
 
     const GripperWaypoint wp = evaluate(time);
     bc.fixNodePosition(node_, wp.position);
@@ -74,4 +73,18 @@ void Gripper::apply(double time, BoundaryConditions& bc) const
         bc.fixNodePosition(neighborNode_, wp.position + neighborDistance_ * wp.tangent);
     if (edge_ >= 0)
         bc.fixEdgeTheta(edge_, wp.theta);
+}
+
+void Gripper::apply(double time, BoundaryConditions& bc) const
+{
+    if (waypoints_.empty())
+        return;
+
+    if (!isActive(time))
+    {
+        unfix(bc);
+        return;
+    }
+
+    fix(time, bc);
 }

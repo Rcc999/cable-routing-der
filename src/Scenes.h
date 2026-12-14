@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FrankaIK.h"
 #include "Simulator.h"
 
 #include <memory>
@@ -65,6 +66,50 @@ struct HarnessTimeline
     double end = 11.0;        // the cable has come to rest
 };
 inline constexpr HarnessTimeline kHarnessTimeline;
+
+// Two-gripper hand-over on the harness board:
+// Gripper A (grippers()[0], holding 3 edges behind the tip) threads Pegs 1 & 2 and pauses in the
+// hand-over zone. Gripper B (grippers()[1]) descends onto the protruding tip, closes at graspB,
+// both grippers hold the cable together until releaseA, then Gripper A releases and Gripper B
+// threads Pegs 3 & 4 and presses the cable into the U-clip. Tail (grippers()[2]) feeds through
+// the fixed guide.
+struct HandoverTimeline
+{
+    double handoverStart = 2.8;  // Gripper A arrives past Peg 2 and holds steady
+    double graspB = 3.1;         // Gripper B closes on the protruding cable tip
+    double releaseA = 3.6;       // Gripper A opens and lifts away (0.5 s dual-hold overlap)
+    double routed = 7.2;         // Gripper B finishes Pegs 3 & 4, waiting beside the U-clip
+    double pressed = 8.4;        // Gripper B lifts cable over wall and presses it into U-clip
+    double released = 9.2;       // Gripper B opens and lifts away
+    double end = 10.6;           // settled cable held by pegs and clip
+};
+inline constexpr HandoverTimeline kHandoverTimeline;
+std::unique_ptr<Simulator> makeGripperHandover(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
+
+// Franka Emika Panda pick-and-route demo on the harness board:
+// The cable initially lies untouched on the board, held only at the feed guide. The 7-DOF Franka
+// Panda approaches from above, descends onto the cable tip, closes its Panda Hand fingers at
+// `grasp`, threads the cable around all four pegs, presses it into the U-clip, releases at
+// `released`, and lifts back to a poised hover pose.
+struct FrankaTimeline
+{
+    double descend = 1.1;   // arm swoops from hover down to the cable tip (fingers open)
+    double grasp = 1.4;     // Panda Hand closes onto the cable tip (tip gripper becomes active)
+    double routed = 6.4;    // arm threads all 4 pegs to wait beside the U-clip
+    double pressed = 7.6;   // arm lifts cable over clip wall and presses into U-clip
+    double released = 8.2;  // hold, then fingers open and release cable
+    double end = 9.6;       // arm lifts back to poised hover; cable stays seated in pegs & clip
+};
+inline constexpr FrankaTimeline kFrankaTimeline;
+
+struct FrankaTarget
+{
+    franka::Pose tcp;
+    double fingerOpen = 0.0;  // extra opening beyond cable radius per finger [m]
+};
+
+std::unique_ptr<Simulator> makeFrankaRouting(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
+FrankaTarget frankaTargetAt(const Simulator& sim, double time, const Vec3& boardOffset = Vec3::Zero());
 
 // Overhand knot (zero gravity): a cable tied into a loose overhand knot. Two grippers pull its
 // ends apart along x until kKnotPullEnd and the knot tightens. Without self-contact the strands

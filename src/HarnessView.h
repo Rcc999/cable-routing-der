@@ -26,6 +26,7 @@ class HarnessView
 public:
     SceneSettings settings = harnessSettings();
     int shown = 0;  // 0: all three materials, 1 to 3: only that one
+    bool colorByPlasticity = false;
 
     // Register everything with Polyscope (which must be empty) and aim the camera.
     void build(double timeStep)
@@ -75,6 +76,10 @@ public:
         ImGui::SliderScalar("clip mu", ImGuiDataType_Double, &settings.clipFriction, &muMin, &muMax, "%.2f");
         ImGui::SliderScalar("board mu", ImGuiDataType_Double, &settings.boardFriction, &muMin, &muMax, "%.2f");
         ImGui::Checkbox("retract pegs and clip at the end", &settings.retractFixtures);
+        if (ImGui::Checkbox("color by plastic curvature", &colorByPlasticity))
+            for (Board& board : boards_)
+                if (board.restCurv)
+                    board.restCurv->setEnabled(colorByPlasticity);
     }
 
     void statePanel() const
@@ -149,6 +154,7 @@ private:
         int notConverged = 0;
 
         polyscope::CurveNetwork* cable = nullptr;
+        polyscope::CurveNetworkNodeScalarQuantity* restCurv = nullptr;
         std::vector<Fixture> fixtures;
         std::array<polyscope::SurfaceMesh*, 2> tipFingers{};
         std::array<polyscope::SurfaceMesh*, 2> tailFingers{};
@@ -255,6 +261,10 @@ private:
         board.cable = polyscope::registerCurveNetworkLine("cable" + tag, board.sim->rod().positions());
         board.cable->setRadius(r, false);
         board.cable->setColor(board.color);
+        board.restCurv =
+            board.cable->addNodeScalarQuantity("rest curvature [1/m]", board.sim->rod().restCurvatureMagnitudes());
+        board.restCurv->setMapRange({0.0, 50.0});
+        board.restCurv->setEnabled(colorByPlasticity);
 
         const Mat3 I = Mat3::Identity();
         // Thick enough for the pegs to sink into it without coming out underneath.
@@ -317,6 +327,8 @@ private:
         {
             const Simulator& sim = *board.sim;
             board.cable->updateNodePositions(sim.rod().positions());
+            if (board.restCurv)
+                board.restCurv->updateData(sim.rod().restCurvatureMagnitudes());
             drawGripper(sim.grippers()[0], sim.time(), board.tipFingers);
             drawGripper(sim.grippers()[1], sim.time(), board.tailFingers);
 

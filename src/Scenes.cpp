@@ -334,6 +334,367 @@ std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const
     return sim;
 }
 
+std::unique_ptr<Simulator> makeGripperHandover(const SceneSettings& settings, const Vec3& boardOffset)
+{
+    const double r = settings.material.radius;
+    const double pegRadius = 0.016;
+    const auto onBoard = [&](const Vec2& p, double z) -> Vec3 { return boardOffset + Vec3(p.x(), p.y(), z); };
+
+    const std::vector<RoutePost> pegs = {
+        {Vec2(0.10, 0.035), pegRadius + r, -1},   // over peg 1
+        {Vec2(0.20, -0.035), pegRadius + r, +1},  // under peg 2
+        {Vec2(0.30, 0.035), pegRadius + r, -1},   // over peg 3
+        {Vec2(0.40, -0.035), pegRadius + r, +1},  // under peg 4
+    };
+    const Vec2 feed(-0.04, 0.0);
+    const Vec2 exit = pegs.back().center - Vec2(0.0, pegs.back().radius);
+    const Vec2 tipEnd = exit + Vec2(0.16, 0.0);
+
+    ContactScene contact;
+    contact.board.enabled = true;
+    contact.board.z = boardOffset.z();
+    contact.stiffness = 0.4 * settings.material.youngsModulus;
+    contact.pegFriction = settings.pegFriction;
+    contact.clipFriction = settings.clipFriction;
+    contact.boardFriction = settings.boardFriction;
+    for (const RoutePost& post : pegs)
+    {
+        Peg peg;
+        peg.center = onBoard(post.center, 0.015);
+        peg.radius = pegRadius;
+        peg.halfHeight = 0.015;
+        contact.pegs.push_back(peg);
+    }
+
+    UClip clip;
+    clip.innerWidth = 2.0 * r + 0.0015;
+    clip.wallHeight = 2.0 * r;
+    clip.center = onBoard(exit + Vec2(0.105, 0.0), clip.wallRadius);
+    contact.clips.push_back(clip);
+
+    UClip guideChannel = clip;
+    guideChannel.center = onBoard(feed - Vec2(clip.halfLength + clip.wallRadius, 0.0), 0.0);
+    guideChannel.retracts = false;
+    contact.clips.push_back(guideChannel);
+    const Vec2 tailEnd = feed - Vec2(2.0 * (clip.halfLength + clip.wallRadius) + 0.008, 0.0);
+
+    const double clipOuterHalfWidth = 0.5 * clip.innerWidth + 2.0 * clip.wallRadius;
+    const double zClip = clip.wallRadius + r;
+    const double zHop = 0.024;
+    const Vec2 clipEntry = exit + Vec2(0.105 - clip.halfLength, clipOuterHalfWidth);
+    const Vec2 tipWait = tipEnd + Vec2(0.0, 0.020);
+
+    const auto neededLength = [](const TautRoute& route) { return route.length() + 1e-3 * route.totalTurn(); };
+    const double length = (feed - tailEnd).norm() + std::max(neededLength(TautRoute(feed, tipEnd, pegs)),
+                                                             neededLength(TautRoute(feed, tipWait, pegs)));
+    const int n = static_cast<int>(std::lround(length / 0.0075)) + 1;
+
+    // Gripper A grasps 3 edges behind the tip so a clean ~22.5 mm stub protrudes for Gripper B.
+    const int stubEdges = 3;
+    const int nodeA = n - 1 - stubEdges;
+    const double lEdge = length / (n - 1);
+    const double stub = stubEdges * lEdge;
+    const double lengthA = length - stub;
+
+    const Vec2 startA = feed + Vec2(0.03, 0.0);
+    const Rod rod = Rod::straight(onBoard(startA - Vec2(lengthA, 0.0), r), onBoard(startA + Vec2(stub, 0.0), r), n,
+                                  settings.material);
+
+    // grippers()[0] = Gripper A (left arm), grippers()[1] = Gripper B (right arm), grippers()[2] = Tail feeder.
+    Gripper gripperA(nodeA, nodeA + 1, nodeA, rod.restEdgeLength(nodeA));
+    Gripper gripperB(n - 1, n - 2, n - 2, rod.restEdgeLength(n - 2));
+    Gripper tail(0, 1, 0, rod.restEdgeLength(0));
+
+    std::vector<RoutePost> guidePosts = pegs;
+    for (RoutePost& post : guidePosts)
+        post.radius += 0.008;
+    guidePosts.push_back({clipEntry, r + 0.004, -1});
+    const TautRoute guide(startA, tipWait, guidePosts);
+
+    // Hand-over happens on the long straight span between Peg 2 and Peg 3.
+    const double sHandoverTip = guide.contactStart(2) - 0.020;
+    const double sHandoverA = sHandoverTip - stub;
+
+    const auto smoothstep = [](double x) { return x * x * (3.0 - 2.0 * x); };
+    const auto passedPegsAt = [&](double s)
+    {
+        std::vector<RoutePost> passed;
+        for (size_t k = 0; k < pegs.size(); ++k)
+            if (s > guide.contactStart(static_cast<int>(k)))
+                passed.push_back(pegs[k]);
+        return passed;
+    };
+
+    // Phase 1 (0 -> handoverStart): Gripper A threads Pegs 1 & 2 to sHandoverA.
+    const int phase1Samples = 160;
+    double tailXHandover = 0.0;
+    for (int i = 0; i <= phase1Samples; ++i)
+    {
+        const double u = static_cast<double>(i) / phase1Samples;
+        const double s = sHandoverA * smoothstep(u);
+        const Vec2 pA = guide.point(s);
+        const TautRoute routeA(feed, pA, passedPegsAt(s));
+        const double tailX = std::min(feed.x() + neededLength(routeA) - lengthA, tailEnd.x());
+        tailXHandover = tailX;
+
+        // Blend Gripper A's orientation smoothly from +x at t=0 to guide's forward tangent.
+        const double blend = smoothstep(std::min(u / 0.12, 1.0));
+        const Vec2 fwd = ((1.0 - blend) * Vec2(1.0, 0.0) + blend * guide.tangent(s)).normalized();
+        const double t = u * kHandoverTimeline.handoverStart;
+        gripperA.addWaypoint({t, onBoard(pA, r), Vec3(fwd.x(), fwd.y(), 0.0), 0.0});
+        tail.addWaypoint({t, onBoard(Vec2(tailX, 0.0), r), Vec3::UnitX(), 0.0});
+    }
+
+    // Phase 2 (handoverStart -> releaseA): Gripper A holds steady; Gripper B grasps the protruding tip
+    // at graspB, both hold together during [graspB, releaseA], then Gripper A opens and lifts away.
+    const Vec2 pAHandover = guide.point(sHandoverA);
+    const Vec2 fwdHandover = guide.tangent(sHandoverA);
+    const Vec2 pBHandover = pAHandover + stub * fwdHandover;
+
+    gripperA.addWaypoint({kHandoverTimeline.releaseA, onBoard(pAHandover, r),
+                          Vec3(fwdHandover.x(), fwdHandover.y(), 0.0), 0.0});
+    gripperA.setReleaseTime(kHandoverTimeline.releaseA);
+
+    gripperB.addWaypoint({kHandoverTimeline.graspB, onBoard(pBHandover, r),
+                          Vec3(-fwdHandover.x(), -fwdHandover.y(), 0.0), 0.0});
+    gripperB.addWaypoint({kHandoverTimeline.releaseA, onBoard(pBHandover, r),
+                          Vec3(-fwdHandover.x(), -fwdHandover.y(), 0.0), 0.0});
+    gripperB.setGraspTime(kHandoverTimeline.graspB);
+
+    tail.addWaypoint({kHandoverTimeline.releaseA, onBoard(Vec2(tailXHandover, 0.0), r), Vec3::UnitX(), 0.0});
+
+    // Phase 3 (releaseA -> routed): Gripper B leads the tip from sHandoverTip through Pegs 3 & 4 to tipWait.
+    const int phase3Samples = 180;
+    const TautRoute routeB0(feed, pBHandover, passedPegsAt(sHandoverTip));
+    const double tailXRaw0 = std::min(feed.x() + neededLength(routeB0) - length, tailEnd.x());
+    const double tailOffset0 = tailXHandover - tailXRaw0;
+
+    for (int i = 1; i <= phase3Samples; ++i)
+    {
+        const double u = static_cast<double>(i) / phase3Samples;
+        const double s = sHandoverTip + (guide.length() - sHandoverTip) * smoothstep(u);
+        const Vec2 tipXY = guide.point(s);
+        const TautRoute routeB(feed, tipXY, passedPegsAt(s));
+        const double fade = 1.0 - smoothstep(std::min(u / 0.15, 1.0));
+        const double tailX = std::min(feed.x() + neededLength(routeB) - length + fade * tailOffset0, tailEnd.x());
+
+        const Vec2 routeBack = -routeB.tangent(routeB.length());
+        const Vec2 back = ((fade) * (-fwdHandover) + (1.0 - fade) * routeBack).normalized();
+        const double t = kHandoverTimeline.releaseA + u * (kHandoverTimeline.routed - kHandoverTimeline.releaseA);
+        gripperB.addWaypoint({t, onBoard(tipXY, r), Vec3(back.x(), back.y(), 0.0), 0.0});
+        tail.addWaypoint({t, onBoard(Vec2(tailX, 0.0), r), Vec3::UnitX(), 0.0});
+    }
+
+    // Phase 4 (routed -> pressed): Gripper B lifts over the clip wall and presses down into the U-clip.
+    const int pressSamples = 60;
+    for (int i = 1; i <= pressSamples; ++i)
+    {
+        const double u = static_cast<double>(i) / pressSamples;
+        const double up = smoothstep(std::min(u / 0.4, 1.0));
+        const double across = smoothstep(std::clamp((u - 0.25) / 0.4, 0.0, 1.0));
+        const double down = smoothstep(std::clamp((u - 0.6) / 0.4, 0.0, 1.0));
+        const double z = r + up * (zHop - r) + down * (zClip - zHop);
+
+        const Vec2 target = tipWait + across * (tipEnd - tipWait);
+        const Vec2 back = (exit - target).normalized();
+        const Vec2 xy = target + 0.6 * (z - r) * (z - r) / (target - exit).norm() * back;
+        const double t = kHandoverTimeline.routed + u * (kHandoverTimeline.pressed - kHandoverTimeline.routed);
+        gripperB.addWaypoint({t, onBoard(xy, z), Vec3(back.x(), back.y(), 0.0), 0.0});
+    }
+    gripperB.setReleaseTime(kHandoverTimeline.released);
+
+    BoundaryConditions bc(rod.numDofs());
+    gripperA.apply(0.0, bc);
+    gripperB.apply(0.0, bc);
+    tail.apply(0.0, bc);
+
+    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripperA, gripperB, tail});
+    sim->plasticity = plasticityFor(settings);
+    sim->newton.tryInertiaShift = true;
+    return sim;
+}
+
+std::unique_ptr<Simulator> makeFrankaRouting(const SceneSettings& settings, const Vec3& boardOffset)
+{
+    const double r = settings.material.radius;
+    const double pegRadius = 0.016;
+    const auto onBoard = [&](const Vec2& p, double z) -> Vec3 { return boardOffset + Vec3(p.x(), p.y(), z); };
+
+    const std::vector<RoutePost> pegs = {
+        {Vec2(0.10, 0.035), pegRadius + r, -1},
+        {Vec2(0.20, -0.035), pegRadius + r, +1},
+        {Vec2(0.30, 0.035), pegRadius + r, -1},
+        {Vec2(0.40, -0.035), pegRadius + r, +1},
+    };
+    const Vec2 feed(-0.04, 0.0);
+    const Vec2 exit = pegs.back().center - Vec2(0.0, pegs.back().radius);
+    const Vec2 tipEnd = exit + Vec2(0.16, 0.0);
+
+    ContactScene contact;
+    contact.board.enabled = true;
+    contact.board.z = boardOffset.z();
+    contact.stiffness = 0.4 * settings.material.youngsModulus;
+    contact.pegFriction = settings.pegFriction;
+    contact.clipFriction = settings.clipFriction;
+    contact.boardFriction = settings.boardFriction;
+    for (const RoutePost& post : pegs)
+    {
+        Peg peg;
+        peg.center = onBoard(post.center, 0.015);
+        peg.radius = pegRadius;
+        peg.halfHeight = 0.015;
+        contact.pegs.push_back(peg);
+    }
+
+    UClip clip;
+    clip.innerWidth = 2.0 * r + 0.0015;
+    clip.wallHeight = 2.0 * r;
+    clip.center = onBoard(exit + Vec2(0.105, 0.0), clip.wallRadius);
+    contact.clips.push_back(clip);
+
+    UClip guideChannel = clip;
+    guideChannel.center = onBoard(feed - Vec2(clip.halfLength + clip.wallRadius, 0.0), 0.0);
+    guideChannel.retracts = false;
+    contact.clips.push_back(guideChannel);
+    const Vec2 tailEnd = feed - Vec2(2.0 * (clip.halfLength + clip.wallRadius) + 0.008, 0.0);
+
+    const double clipOuterHalfWidth = 0.5 * clip.innerWidth + 2.0 * clip.wallRadius;
+    const double zClip = clip.wallRadius + r;
+    const double zHop = 0.024;
+    const Vec2 clipEntry = exit + Vec2(0.105 - clip.halfLength, clipOuterHalfWidth);
+    const Vec2 tipWait = tipEnd + Vec2(0.0, 0.020);
+
+    const auto neededLength = [](const TautRoute& route) { return route.length() + 1e-3 * route.totalTurn(); };
+    const double length = (feed - tailEnd).norm() + std::max(neededLength(TautRoute(feed, tipEnd, pegs)),
+                                                             neededLength(TautRoute(feed, tipWait, pegs)));
+    const int n = static_cast<int>(std::lround(length / 0.0075)) + 1;
+
+    const Vec2 tipStart = feed + Vec2(0.03, 0.0);
+    const Rod rod =
+        Rod::straight(onBoard(tipStart - Vec2(length, 0.0), r), onBoard(tipStart, r), n, settings.material);
+
+    Gripper tip(n - 1, n - 2, n - 2, rod.restEdgeLength(n - 2));
+    Gripper tail(0, 1, 0, rod.restEdgeLength(0));
+
+    // Hold the tail stationary while the Franka approaches and grasps the cable tip.
+    const double tailStartX = tipStart.x() - length;
+    tail.addWaypoint({0.0, onBoard(Vec2(tailStartX, 0.0), r), Vec3::UnitX(), 0.0});
+    tip.setGraspTime(kFrankaTimeline.grasp);
+
+    const auto smoothstep = [](double x) { return x * x * (3.0 - 2.0 * x); };
+    const auto addWaypoints = [&](double time, const Vec2& tipXY, const std::vector<RoutePost>& passed)
+    {
+        const TautRoute route(feed, tipXY, passed);
+        const double tailX = std::min(feed.x() + neededLength(route) - length, tailEnd.x());
+        const Vec2 back = -route.tangent(route.length());
+        tip.addWaypoint({time, onBoard(tipXY, r), Vec3(back.x(), back.y(), 0.0), 0.0});
+        tail.addWaypoint({time, onBoard(Vec2(tailX, 0.0), r), Vec3::UnitX(), 0.0});
+    };
+
+    std::vector<RoutePost> guidePosts = pegs;
+    for (RoutePost& post : guidePosts)
+        post.radius += 0.008;
+    guidePosts.push_back({clipEntry, r + 0.004, -1});
+    const TautRoute guide(tipStart, tipWait, guidePosts);
+
+    const int routeSamples = 300;
+    const double routeDur = kFrankaTimeline.routed - kFrankaTimeline.grasp;
+    for (int i = 0; i <= routeSamples; ++i)
+    {
+        const double u = static_cast<double>(i) / routeSamples;
+        const double s = guide.length() * smoothstep(u);
+        std::vector<RoutePost> passed;
+        for (size_t k = 0; k < pegs.size(); ++k)
+            if (s > guide.contactStart(static_cast<int>(k)))
+                passed.push_back(pegs[k]);
+        addWaypoints(kFrankaTimeline.grasp + u * routeDur, guide.point(s), passed);
+    }
+
+    const int pressSamples = 60;
+    const double pressDur = kFrankaTimeline.pressed - kFrankaTimeline.routed;
+    for (int i = 1; i <= pressSamples; ++i)
+    {
+        const double u = static_cast<double>(i) / pressSamples;
+        const double up = smoothstep(std::min(u / 0.4, 1.0));
+        const double across = smoothstep(std::clamp((u - 0.25) / 0.4, 0.0, 1.0));
+        const double down = smoothstep(std::clamp((u - 0.6) / 0.4, 0.0, 1.0));
+        const double z = r + up * (zHop - r) + down * (zClip - zHop);
+
+        const Vec2 target = tipWait + across * (tipEnd - tipWait);
+        const Vec2 back = (exit - target).normalized();
+        const Vec2 xy = target + 0.6 * (z - r) * (z - r) / (target - exit).norm() * back;
+        tip.addWaypoint({kFrankaTimeline.routed + u * pressDur, onBoard(xy, z), Vec3(back.x(), back.y(), 0.0), 0.0});
+    }
+    tip.setReleaseTime(kFrankaTimeline.released);
+
+    BoundaryConditions bc(rod.numDofs());
+    tip.apply(0.0, bc);
+    tail.apply(0.0, bc);
+
+    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{tip, tail});
+    sim->plasticity = plasticityFor(settings);
+    sim->newton.tryInertiaShift = true;
+    return sim;
+}
+
+FrankaTarget frankaTargetAt(const Simulator& sim, double time, const Vec3& boardOffset)
+{
+    const auto smoothstep = [](double x)
+    {
+        x = std::clamp(x, 0.0, 1.0);
+        return x * x * (3.0 - 2.0 * x);
+    };
+
+    const Gripper& tip = sim.grippers()[0];
+    const GripperWaypoint graspWp = tip.evaluate(kFrankaTimeline.grasp);
+    const GripperWaypoint releaseWp = tip.evaluate(kFrankaTimeline.released);
+
+    const Vec3 startHover = boardOffset + Vec3(0.08, 0.06, 0.20);
+    const Vec3 endHover = releaseWp.position + Vec3(-0.08, 0.08, 0.19);
+    const double maxOpen = 0.018;
+
+    FrankaTarget out;
+    if (time < kFrankaTimeline.descend)
+    {
+        // Swoop smoothly from poised hover down to the cable tip with fingers open.
+        const double u = smoothstep(time / kFrankaTimeline.descend);
+        const Vec3 mid = graspWp.position + Vec3(0.0, 0.0, 0.09);
+        // Quadratic Bezier: startHover -> mid -> graspWp.position (clean vertical final approach!)
+        out.tcp.position = (1.0 - u) * (1.0 - u) * startHover + 2.0 * (1.0 - u) * u * mid + u * u * graspWp.position;
+        out.tcp.rotation = franka::topDownGraspRotation(graspWp.tangent);
+        out.fingerOpen = maxOpen;
+    }
+    else if (time < kFrankaTimeline.grasp)
+    {
+        // Hold at the cable tip while closing the Panda Hand fingers smoothly.
+        const double u = smoothstep((time - kFrankaTimeline.descend) / (kFrankaTimeline.grasp - kFrankaTimeline.descend));
+        out.tcp.position = graspWp.position;
+        out.tcp.rotation = franka::topDownGraspRotation(graspWp.tangent);
+        out.fingerOpen = (1.0 - u) * maxOpen;
+    }
+    else if (time < kFrankaTimeline.released)
+    {
+        // Actively routing the cable through pegs and pressing into the U-clip.
+        const GripperWaypoint wp = tip.evaluate(time);
+        out.tcp.position = wp.position;
+        out.tcp.rotation = franka::topDownGraspRotation(wp.tangent);
+        out.fingerOpen = 0.0;
+    }
+    else
+    {
+        // Open fingers (0.25 s), then lift cleanly straight up and glide to poised hover.
+        const double since = time - kFrankaTimeline.released;
+        const double openU = smoothstep(since / 0.25);
+        const double liftU = smoothstep((since - 0.22) / 1.05);
+        const Vec3 liftMid = releaseWp.position + Vec3(0.0, 0.0, 0.11);
+        out.tcp.position =
+            (1.0 - liftU) * (1.0 - liftU) * releaseWp.position + 2.0 * (1.0 - liftU) * liftU * liftMid + liftU * liftU * endHover;
+        out.tcp.rotation = franka::topDownGraspRotation(releaseWp.tangent);
+        out.fingerOpen = openU * maxOpen;
+    }
+    return out;
+}
+
 namespace
 {
 

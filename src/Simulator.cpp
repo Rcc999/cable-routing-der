@@ -22,8 +22,14 @@ void Simulator::step()
     const VecX fg = gravityForce();
 
     // Advance scripted grippers to the target time t + h.
+    // Unfix inactive grippers first, then apply active ones so an overlapping
+    // hand-over never unfixes DOFs held by the incoming gripper.
     for (const Gripper& gripper : grippers_)
-        gripper.apply(nextTime, bc_);
+        if (!gripper.isActive(nextTime))
+            gripper.unfix(bc_);
+    for (const Gripper& gripper : grippers_)
+        if (gripper.isActive(nextTime))
+            gripper.fix(nextTime, bc_);
 
     contact_.setTime(nextTime);
 

@@ -43,6 +43,8 @@ cable-project/
 │  ├─ main.cpp            viewer entry point (Polyscope)
 │  └─ Types.h             Eigen aliases, state layout
 ├─ tests/                 each .cpp becomes a test executable (return 0 = pass)
+├─ tools/                 headless simulation exporter (`export_scene`)
+├─ blender/               Blender Cycles/EEVEE offline rendering scripts
 └─ docs/                  project plan
 ```
 
@@ -61,7 +63,8 @@ Planned modules in `src/` (added as we go):
 | `Simulator.h/.cpp` | `step()`: predict, Newton with line search, update |
 | `TautRoute.h/.cpp` | shortest path around posts; the harness grippers follow it |
 | `ShapeMetrics.h` | how much of its routed shape a cable keeps |
-| `Scenes.cpp` | cantilever, twist buckling, single peg, harness board, overhand knot, ring clip |
+| `FrankaIK.h` | 7-DOF Franka Emika Panda modified-DH FK + damped least-squares IK |
+| `Scenes.cpp` | cantilever, twist buckling, single peg, harness board, overhand knot, ring clip, gripper hand-over, Franka arm routing |
 | `HarnessView.h` | viewer part of the harness board: three materials side by side |
 
 Any `.cpp` in `src/` other than `main.cpp` is compiled into `cable_core`; any `.cpp` in
@@ -88,6 +91,18 @@ The elastic cable straightens, the semi-plastic one keeps about half of its bend
 one nearly all. `test_harness_board` checks this, together with convergence, penetration
 (< 5 % of the cable radius for pegs and clip) and that the cable stays in the clip.
 
+## Offline rendering (Blender)
+
+Export any showcase scene to a JSON frame cache (centerline positions, material directors `m1`,
+fixtures, and animated gripper jaws) and render photorealistic stills or MP4 videos with Blender Cycles:
+
+```bash
+./blender/render_all.sh stills          # hero stills of all scenes -> output/renders/stills/
+./blender/render_all.sh video harness   # 30 fps Cycles MP4 -> output/renders/videos/harness.mp4
+```
+
+You can also capture Polyscope PNG frames directly via the **record PNGs** checkbox in `./build/cable_sim`.
+
 ## Milestones
 
 | Due | Milestone | Validation |
@@ -100,14 +115,15 @@ one nearly all. `test_harness_board` checks this, together with convergence, pen
 | 07.12 | **Desired target:** harness board, 3–4 pegs + U-clip, three materials | side-by-side release |
 | 15.12 | Tuning, rendering, **final presentation** | |
 
-Bonus, done:
+Bonus, done (all four targets):
 
 | Bonus | Scenes in the viewer | Validation |
 |---|---|---|
-| Self-contact with friction | *Overhand knot*; *Twist buckling* with 6 turns, slack 0.35, 100 nodes | knot stays tied (knot determinant); bending energy → πB/R for a thin cable; twist + writhe = applied turns |
-| Cable sliding through a closed ring clip with friction | *Ring clip* | tension ratio e^{μπ} (soft cable) and (1 + sin β)/(1 − sin β), tan β = μ (stiff cable, touches at one point) |
-
-Bonus, open: gripper hand-over, Blender rendering.
+| Self-contact with friction | *Overhand knot*; *Twist buckling* (*6-turn loop* preset) | knot stays tied (knot determinant); bending energy → πB/R for a thin cable; twist + writhe = applied turns |
+| Cable sliding through a closed ring clip with friction | *Ring clip* (*Hold* / *Slip* presets) | tension ratio e^{μπ} (soft cable) and (1 + sin β)/(1 − sin β), tan β = μ (stiff cable, touches at one point) |
+| Two grippers handing the cable over | *Gripper hand-over* | `test_gripper_handover`: zero-jump hand-over during dual hold, < 5 % penetration, all 4 pegs + U-clip seated |
+| Offline rendering in Blender | `export_scene` + `blender/render_cable.py` | Cycles GPU tube sweep with exact DER `m1` twist stripes, metallic fixtures, animated grippers |
+| Franka Emika Panda pick-and-route | *Franka arm routing* (`export_scene franka`) | `test_franka_routing`: 7-DOF DLS IK (< 0.03 mm TCP error), cable pick-up, 4-peg slalom, U-clip press & release |
 
 ## References
 

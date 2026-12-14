@@ -28,15 +28,19 @@ public:
 
     void addWaypoint(const GripperWaypoint& wp);
     void setSmoothstep(bool enabled) { smoothstep_ = enabled; }
+    void setGraspTime(double time) { graspTime_ = time; }
     void setReleaseTime(double time) { releaseTime_ = time; }
+    double graspTime() const { return graspTime_; }
     double releaseTime() const { return releaseTime_; }
-    bool isActive(double time) const { return time < releaseTime_; }
+    bool isActive(double time) const { return time >= graspTime_ && time < releaseTime_; }
 
     GripperWaypoint evaluate(double time) const;
 
     // Update BoundaryConditions with the gripper's prescribed DOFs at `time`
-    // (or unfix them once time >= releaseTime).
+    // (or unfix them when inactive).
     void apply(double time, BoundaryConditions& bc) const;
+    void fix(double time, BoundaryConditions& bc) const;
+    void unfix(BoundaryConditions& bc) const;
 
     int node() const { return node_; }
     int neighborNode() const { return neighborNode_; }
@@ -49,6 +53,7 @@ private:
     int edge_ = -1;
     double neighborDistance_ = 0.0;
     bool smoothstep_ = false;
+    double graspTime_ = -std::numeric_limits<double>::infinity();
     double releaseTime_ = std::numeric_limits<double>::infinity();
     std::vector<GripperWaypoint> waypoints_;
 };
