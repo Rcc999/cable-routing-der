@@ -243,7 +243,7 @@ def rot3_to_matrix(rot: list[list[float]]) -> Matrix:
 class FrankaArmRig:
     """Official 7-DOF Franka Emika Panda CAD rig loaded from MuJoCo Menagerie OBJ assets + panda.xml."""
 
-    def __init__(self, cable_radius: float) -> None:
+    def __init__(self, cable_radius: float, prefix: str = "Panda") -> None:
         self.cable_radius = cable_radius
         assets_dir = Path(__file__).resolve().parent / "assets" / "franka_panda"
         xml_path = assets_dir / "panda.xml"
@@ -255,11 +255,11 @@ class FrankaArmRig:
 
         # Photorealistic AgX studio materials matching the real Franka Emika Panda finish
         mats: dict[str, bpy.types.Material] = {
-            "white": make_principled_material("PandaWhite", (0.86, 0.87, 0.89), metallic=0.04, roughness=0.22, coat=0.45),
-            "off_white": make_principled_material("PandaOffWhite", (0.72, 0.75, 0.77), metallic=0.10, roughness=0.28, coat=0.25),
-            "black": make_principled_material("PandaBlack", (0.045, 0.048, 0.055), metallic=0.22, roughness=0.36),
-            "light_blue": make_principled_material("PandaBlue", (0.02, 0.34, 0.72), metallic=0.05, roughness=0.25, coat=0.40),
-            "green": make_principled_material("PandaGreenLED", (0.05, 0.85, 0.15), metallic=0.0, roughness=0.20),
+            "white": make_principled_material(f"{prefix}_White", (0.86, 0.87, 0.89), metallic=0.04, roughness=0.22, coat=0.45),
+            "off_white": make_principled_material(f"{prefix}_OffWhite", (0.72, 0.75, 0.77), metallic=0.10, roughness=0.28, coat=0.25),
+            "black": make_principled_material(f"{prefix}_Black", (0.045, 0.048, 0.055), metallic=0.22, roughness=0.36),
+            "light_blue": make_principled_material(f"{prefix}_Blue", (0.02, 0.34, 0.72), metallic=0.05, roughness=0.25, coat=0.40),
+            "green": make_principled_material(f"{prefix}_GreenLED", (0.05, 0.85, 0.15), metallic=0.0, roughness=0.20),
         }
         # Subtle emissive glow on the Panda status LEDs
         for led_name, col, strength in (
@@ -295,7 +295,7 @@ class FrankaArmRig:
             if bname not in target_bodies:
                 continue
 
-            parent = bpy.data.objects.new(f"Panda_{bname}", None)
+            parent = bpy.data.objects.new(f"{prefix}_{bname}", None)
             bpy.context.scene.collection.objects.link(parent)
             self.bodies[bname] = parent
 
@@ -314,7 +314,7 @@ class FrankaArmRig:
                     up_axis="Z",
                 )
                 for imported in list(bpy.context.selected_objects):
-                    imported.name = f"Panda_{bname}_{mname}"
+                    imported.name = f"{prefix}_{bname}_{mname}"
                     imported.parent = parent
                     imported.data.materials.clear()
                     imported.data.materials.append(mats.get(mat_name, mats["white"]))
@@ -691,10 +691,12 @@ def main() -> None:
         ]
         gripper_objs.append(fingers)
 
-    # Optional articulated 7-DOF Franka Emika Panda arm
-    franka_rig: FrankaArmRig | None = None
-    if data.get("has_franka", False):
-        franka_rig = FrankaArmRig(float(data.get("franka_cable_radius", 0.0025)))
+    # Optional articulated 7-DOF Franka Emika Panda arm(s)
+    num_frankas = int(data.get("num_frankas", 1 if data.get("has_franka", False) else 0))
+    franka_rigs: list[FrankaArmRig] = [
+        FrankaArmRig(float(data.get("franka_cable_radius", 0.0025)), prefix=f"Panda{idx}")
+        for idx in range(num_frankas)
+    ]
 
     def apply_frame(frame_idx: int) -> None:
         fr = frames[frame_idx]
@@ -723,8 +725,10 @@ def main() -> None:
                     pose = gf["fingers"][side]
                     f_obj.matrix_world = Matrix.Translation(Vector(pose["center"])) @ rows_to_matrix(pose["axes"])
 
-        if franka_rig is not None and "franka" in fr:
-            franka_rig.update(fr["franka"])
+        if franka_rigs:
+            arm_frames = fr.get("frankas") or ([fr["franka"]] if "franka" in fr else [])
+            for rig, arm_fr in zip(franka_rigs, arm_frames):
+                rig.update(arm_fr)
 
     frame_indices = parse_frame_list(args, num_frames)
     apply_frame(frame_indices[0])

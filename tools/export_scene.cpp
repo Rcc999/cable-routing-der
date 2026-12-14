@@ -65,7 +65,7 @@ struct FrameData
     double retractSink = 0.0;
     std::vector<CableFrame> cables;
     std::vector<GripperFrame> grippers;
-    FrankaFrame franka;
+    std::vector<FrankaFrame> frankas;
 };
 
 struct BoardDef
@@ -128,7 +128,7 @@ struct ExportData
     std::vector<RingDef> rings;
     std::vector<CableDef> cables;
     std::vector<GripperDef> grippers;
-    bool hasFranka = false;
+    int numFrankas = 0;
     double frankaCableRadius = 0.0025;
     std::vector<FrameData> frames;
 };
@@ -306,7 +306,7 @@ void writeJson(const ExportData& data, const std::string& path)
         os << (i + 1 < data.grippers.size() ? ",\n" : "\n");
     }
     os << "  ],\n";
-    os << "  \"has_franka\": " << (data.hasFranka ? "true" : "false") << ",\n";
+    os << "  \"num_frankas\": " << data.numFrankas << ",\n";
     os << "  \"franka_cable_radius\": " << data.frankaCableRadius << ",\n";
 
     os << "  \"frames\": [\n";
@@ -353,20 +353,26 @@ void writeJson(const ExportData& data, const std::string& path)
                 os << ",";
         }
         os << "]";
-        if (fr.franka.enabled)
+        if (!fr.frankas.empty())
         {
-            os << ", \"franka\": {\"finger_open\": " << fr.franka.fingerOpen << ", \"transforms\": [";
-            for (int k = 0; k < 10; ++k)
+            os << ", \"frankas\": [";
+            for (size_t a = 0; a < fr.frankas.size(); ++a)
             {
-                const Vec3 p = fr.franka.transforms[k].block<3, 1>(0, 3);
-                const Mat3 R = fr.franka.transforms[k].block<3, 3>(0, 0);
-                os << "{\"pos\": ";
-                writeVec3(os, p);
-                os << ", \"rot\": ";
-                writeMat3(os, R);
-                os << "}" << (k < 9 ? "," : "");
+                const auto& arm = fr.frankas[a];
+                os << "{\"finger_open\": " << arm.fingerOpen << ", \"transforms\": [";
+                for (int k = 0; k < 10; ++k)
+                {
+                    const Vec3 p = arm.transforms[k].block<3, 1>(0, 3);
+                    const Mat3 R = arm.transforms[k].block<3, 3>(0, 0);
+                    os << "{\"pos\": ";
+                    writeVec3(os, p);
+                    os << ", \"rot\": ";
+                    writeMat3(os, R);
+                    os << "}" << (k < 9 ? "," : "");
+                }
+                os << "]}" << (a + 1 < fr.frankas.size() ? "," : "");
             }
-            os << "]}";
+            os << "]";
         }
         os << "}" << (f + 1 < data.frames.size() ? ",\n" : "\n");
     }
@@ -476,13 +482,18 @@ ExportData runHandover()
     ExportData out;
     out.scene = "handover";
     out.fps = 60;
-    const Vec3 center(0.24, 0.0, 0.0);
-    out.camTarget = center;
-    out.camEye = center + Vec3(0.0, -0.44, 0.58);
-    out.camLens = 38.0;
+    out.numFrankas = 2;
+
+    // Elevated ~52-deg view looking cleanly down over all 4 pegs, the U-clip, and the feed guide,
+    // with both official Franka Emika Panda arms framed cleanly behind the harness board.
+    out.camTarget = Vec3(0.25, 0.07, 0.12);
+    out.camEye = Vec3(0.25, -0.82, 1.08);
+    out.camLens = 34.0;
 
     SceneSettings s = harnessSettings();
     s.plasticityPreset = PlasticityPreset::SemiPlastic;
+    out.frankaCableRadius = s.material.radius;
+
     const double dt = 1.0 / out.fps;
     const int totalSteps = static_cast<int>(std::lround(kHandoverTimeline.end / dt));
     const Vec3 jawHalf(0.005, 0.0015, 0.010);
@@ -499,10 +510,15 @@ ExportData runHandover()
 
     out.cables.push_back({"Cable", s.material.radius, {0.88, 0.30, 0.03}, {0.96, 0.96, 0.98}, false, -1,
                           sim->rod().numNodes()});
-    // Distinct metallic jaw colors for Arm A (cobalt blue), Arm B (gold), and Tail feeder (charcoal).
-    out.grippers.push_back({"arm_A", {0.05, 0.38, 0.82}, jawHalf});
-    out.grippers.push_back({"arm_B", {0.88, 0.56, 0.04}, jawHalf});
+    // Tail feeder stays a compact fixture jaw on the left; Arms A and B are full Franka Panda robots.
     out.grippers.push_back({"tail", {0.10, 0.11, 0.14}, jawHalf});
+
+    const auto bases = handoverFrankaBases();
+    const auto initTargets = handoverFrankaTargetsAt(*sim, 0.0);
+    std::array<franka::Vec7, 2> qArms = {
+        franka::solveIK(initTargets[0].tcp, franka::homeJoints(), bases[0], franka::homeJoints(), 200),
+        franka::solveIK(initTargets[1].tcp, franka::homeJoints(), bases[1], franka::homeJoints(), 200),
+    };
 
     out.frames.resize(totalSteps + 1);
     const double r = s.material.radius;
@@ -510,11 +526,20 @@ ExportData runHandover()
     {
         if (step > 0)
             sim->step();
+
+        const auto targets = handoverFrankaTargetsAt(*sim, sim->time());
         FrameData& fr = out.frames[step];
         fr.time = sim->time();
         fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
-        for (size_t g = 0; g < sim->grippers().size(); ++g)
-            fr.grippers.push_back(computeGripperFrame(sim->grippers()[g], sim->time(), r, jawHalf));
+        fr.grippers.push_back(computeGripperFrame(sim->grippers()[2], sim->time(), r, jawHalf));
+        fr.frankas.resize(2);
+        for (int a = 0; a < 2; ++a)
+        {
+            qArms[a] = franka::solveIK(targets[a].tcp, qArms[a], bases[a]);
+            fr.frankas[a].enabled = true;
+            fr.frankas[a].transforms = franka::forwardKinematics(qArms[a], bases[a]);
+            fr.frankas[a].fingerOpen = targets[a].fingerOpen;
+        }
     }
     return out;
 }
@@ -627,7 +652,7 @@ ExportData runFranka()
     ExportData out;
     out.scene = "franka";
     out.fps = 60;
-    out.hasFranka = true;
+    out.numFrankas = 1;
 
     // Wide 3/4 studio shot showing the entire Franka Emika Panda arm (including high elbow)
     // rising behind the board and the full 4-peg harness board + U-clip in the foreground.
@@ -676,9 +701,11 @@ ExportData runFranka()
         fr.time = sim->time();
         fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
         fr.grippers.push_back(computeGripperFrame(sim->grippers()[1], sim->time(), r, jawHalf));
-        fr.franka.enabled = true;
-        fr.franka.transforms = franka::forwardKinematics(qArm, basePose);
-        fr.franka.fingerOpen = target.fingerOpen;
+        FrankaFrame arm;
+        arm.enabled = true;
+        arm.transforms = franka::forwardKinematics(qArm, basePose);
+        arm.fingerOpen = target.fingerOpen;
+        fr.frankas.push_back(arm);
     }
     return out;
 }

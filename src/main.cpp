@@ -49,11 +49,16 @@ polyscope::CurveNetworkNodeScalarQuantity* restCurvColors = nullptr;
 polyscope::CurveNetworkEdgeVectorQuantity* frameVectors = nullptr;
 polyscope::PointCloud* gripperCloud = nullptr;
 std::vector<std::array<polyscope::SurfaceMesh*, 2>> jawMeshes;
-franka::Vec7 frankaJoints = franka::homeJoints();
-polyscope::CurveNetwork* frankaLinks = nullptr;
-polyscope::PointCloud* frankaJointCloud = nullptr;
-polyscope::SurfaceMesh* frankaHandBody = nullptr;
-std::array<polyscope::SurfaceMesh*, 2> frankaFingers = {nullptr, nullptr};
+struct PolyscopeFrankaArm
+{
+    franka::Pose base;
+    franka::Vec7 joints = franka::homeJoints();
+    polyscope::CurveNetwork* links = nullptr;
+    polyscope::PointCloud* jointCloud = nullptr;
+    polyscope::SurfaceMesh* handBody = nullptr;
+    std::array<polyscope::SurfaceMesh*, 2> fingers = {nullptr, nullptr};
+};
+std::vector<PolyscopeFrankaArm> frankaArms;
 bool playing = false;
 bool recordingFrames = false;
 int recordedFrameCount = 0;
@@ -174,7 +179,7 @@ void updateJawMeshes()
 
     for (size_t g = 0; g < sim->grippers().size(); ++g)
     {
-        if (sceneIndex == kFrankaScene && g == 0)
+        if ((sceneIndex == kFrankaScene && g == 0) || (sceneIndex == kHandoverScene && g < 2))
         {
             jawMeshes[g][0]->setEnabled(false);
             jawMeshes[g][1]->setEnabled(false);
@@ -218,43 +223,56 @@ void updateJawMeshes()
 
 void updateFrankaMeshes()
 {
-    if (sceneIndex != kFrankaScene || !frankaLinks || !frankaJointCloud || !frankaHandBody)
+    if (frankaArms.empty())
         return;
 
-    const franka::Pose basePose = franka::defaultHarnessBasePose();
-    const FrankaTarget target = frankaTargetAt(*sim, sim->time());
-    frankaJoints = franka::solveIK(target.tcp, frankaJoints, basePose);
-    const auto T = franka::forwardKinematics(frankaJoints, basePose);
+    std::vector<FrankaTarget> targets;
+    if (sceneIndex == kFrankaScene)
+        targets = {frankaTargetAt(*sim, sim->time())};
+    else if (sceneIndex == kHandoverScene)
+    {
+        const auto pair = handoverFrankaTargetsAt(*sim, sim->time());
+        targets = {pair[0], pair[1]};
+    }
+    if (targets.size() != frankaArms.size())
+        return;
 
-    const Vec3 p0 = T[0].block<3, 1>(0, 3);
-    const Vec3 p1 = T[1].block<3, 1>(0, 3);
-    const Vec3 p3 = T[3].block<3, 1>(0, 3);
-    const Vec3 p4 = T[4].block<3, 1>(0, 3);
-    const Vec3 p5 = T[5].block<3, 1>(0, 3);
-    const Vec3 z5 = T[5].block<3, 1>(0, 2);
-    const Vec3 pKnee = p5 - franka::kD5 * z5;
-    const Vec3 p7 = T[7].block<3, 1>(0, 3);
-    const Vec3 p8 = T[8].block<3, 1>(0, 3);
-
-    const std::vector<Vec3> linkNodes = {p0, p1, p3, p4, pKnee, p5, p7, p8};
-    frankaLinks->updateNodePositions(linkNodes);
-    frankaJointCloud->updatePointPositions(std::vector<Vec3>{p1, p4, p5, p7});
-
-    const Vec3 pFlange = T[8].block<3, 1>(0, 3);
-    const Vec3 pTcp = T[9].block<3, 1>(0, 3);
-    const Mat3 RHand = T[9].block<3, 3>(0, 0);
-    const Mat3 axes = RHand.transpose();
-    const Vec3 yHand = RHand.col(1);
-    const Vec3 zHand = RHand.col(2);
-
-    frankaHandBody->updateVertexPositions(orientedBoxVerts(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
     const double r = sim->rod().material().radius;
     const Vec3 fHalf(0.0085, 0.0032, 0.027);
-    for (int side = 0; side < 2; ++side)
+    for (size_t a = 0; a < frankaArms.size(); ++a)
     {
-        const double sign = (side == 0) ? 1.0 : -1.0;
-        const Vec3 center = pTcp - 0.023 * zHand + sign * (r + fHalf.y() + target.fingerOpen) * yHand;
-        frankaFingers[side]->updateVertexPositions(orientedBoxVerts(center, fHalf, axes));
+        PolyscopeFrankaArm& arm = frankaArms[a];
+        arm.joints = franka::solveIK(targets[a].tcp, arm.joints, arm.base);
+        const auto T = franka::forwardKinematics(arm.joints, arm.base);
+
+        const Vec3 p0 = T[0].block<3, 1>(0, 3);
+        const Vec3 p1 = T[1].block<3, 1>(0, 3);
+        const Vec3 p3 = T[3].block<3, 1>(0, 3);
+        const Vec3 p4 = T[4].block<3, 1>(0, 3);
+        const Vec3 p5 = T[5].block<3, 1>(0, 3);
+        const Vec3 z5 = T[5].block<3, 1>(0, 2);
+        const Vec3 pKnee = p5 - franka::kD5 * z5;
+        const Vec3 p7 = T[7].block<3, 1>(0, 3);
+        const Vec3 p8 = T[8].block<3, 1>(0, 3);
+
+        arm.links->updateNodePositions(std::vector<Vec3>{p0, p1, p3, p4, pKnee, p5, p7, p8});
+        arm.jointCloud->updatePointPositions(std::vector<Vec3>{p1, p4, p5, p7});
+
+        const Vec3 pFlange = T[8].block<3, 1>(0, 3);
+        const Vec3 pTcp = T[9].block<3, 1>(0, 3);
+        const Mat3 RHand = T[9].block<3, 3>(0, 0);
+        const Mat3 axes = RHand.transpose();
+        const Vec3 yHand = RHand.col(1);
+        const Vec3 zHand = RHand.col(2);
+
+        arm.handBody->updateVertexPositions(
+            orientedBoxVerts(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
+        for (int side = 0; side < 2; ++side)
+        {
+            const double sign = (side == 0) ? 1.0 : -1.0;
+            const Vec3 center = pTcp - 0.023 * zHand + sign * (r + fHalf.y() + targets[a].fingerOpen) * yHand;
+            arm.fingers[side]->updateVertexPositions(orientedBoxVerts(center, fHalf, axes));
+        }
     }
 }
 
@@ -371,56 +389,60 @@ void drawFixtures()
     }
 
     jawMeshes.clear();
-    frankaLinks = nullptr;
-    frankaJointCloud = nullptr;
-    frankaHandBody = nullptr;
-    frankaFingers = {nullptr, nullptr};
-    if (sceneIndex == kFrankaScene)
+    frankaArms.clear();
+    const auto registerPolyscopeFranka = [&](const std::string& tag, const franka::Pose& basePose,
+                                             const FrankaTarget& initTarget)
     {
-        const franka::Pose basePose = franka::defaultHarnessBasePose();
-        frankaJoints = franka::solveIK(frankaTargetAt(*sim, 0.0).tcp, franka::homeJoints(), basePose,
-                                       franka::homeJoints(), 200);
-        const std::vector<Vec3> initNodes(8, basePose.position);
-        frankaLinks = polyscope::registerCurveNetworkLine("franka_arm", initNodes);
-        frankaLinks->setRadius(0.042, false);
-        frankaLinks->setColor({0.94, 0.95, 0.96});
-        frankaJointCloud = polyscope::registerPointCloud("franka_joints", std::vector<Vec3>(4, basePose.position));
-        frankaJointCloud->setPointRadius(0.056, false);
-        frankaJointCloud->setPointColor({0.14, 0.15, 0.17});
-        frankaHandBody = addOrientedBox("franka_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
+        PolyscopeFrankaArm arm;
+        arm.base = basePose;
+        arm.joints = franka::solveIK(initTarget.tcp, franka::homeJoints(), basePose, franka::homeJoints(), 200);
+        arm.links = polyscope::registerCurveNetworkLine(tag + "_arm", std::vector<Vec3>(8, basePose.position));
+        arm.links->setRadius(0.040, false);
+        arm.links->setColor({0.94, 0.95, 0.96});
+        arm.jointCloud = polyscope::registerPointCloud(tag + "_joints", std::vector<Vec3>(4, basePose.position));
+        arm.jointCloud->setPointRadius(0.054, false);
+        arm.jointCloud->setPointColor({0.14, 0.15, 0.17});
+        arm.handBody = addOrientedBox(tag + "_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
         for (int side = 0; side < 2; ++side)
-            frankaFingers[side] = addOrientedBox("franka_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
-                                                 Mat3::Identity(), {0.42, 0.46, 0.52});
-        std::array<polyscope::SurfaceMesh*, 2> dummyPair{};
+            arm.fingers[side] = addOrientedBox(tag + "_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+                                               Mat3::Identity(), {0.42, 0.46, 0.52});
+        frankaArms.push_back(arm);
+    };
+    const auto makeHiddenPair = [&](const std::string& tag)
+    {
+        std::array<polyscope::SurfaceMesh*, 2> pair{};
         for (int side = 0; side < 2; ++side)
         {
-            dummyPair[side] = addOrientedBox("tip_hidden_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
-                                             Mat3::Identity(), {0.1, 0.1, 0.1});
-            dummyPair[side]->setEnabled(false);
+            pair[side] = addOrientedBox(tag + "_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
+                                        Mat3::Identity(), {0.1, 0.1, 0.1});
+            pair[side]->setEnabled(false);
         }
-        std::array<polyscope::SurfaceMesh*, 2> tailPair{};
+        return pair;
+    };
+    const auto makeTailPair = [&]
+    {
+        std::array<polyscope::SurfaceMesh*, 2> pair{};
         for (int side = 0; side < 2; ++side)
-            tailPair[side] = addOrientedBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
-                                            Mat3::Identity(), {0.16, 0.17, 0.20});
-        jawMeshes.push_back(dummyPair);
-        jawMeshes.push_back(tailPair);
+            pair[side] = addOrientedBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+                                        Mat3::Identity(), {0.16, 0.17, 0.20});
+        return pair;
+    };
+
+    if (sceneIndex == kFrankaScene)
+    {
+        registerPolyscopeFranka("franka", franka::defaultHarnessBasePose(), frankaTargetAt(*sim, 0.0));
+        jawMeshes.push_back(makeHiddenPair("tip_hidden"));
+        jawMeshes.push_back(makeTailPair());
     }
     else if (sceneIndex == kHandoverScene)
     {
-        const std::array<glm::vec3, 3> jawColors = {
-            glm::vec3(0.10f, 0.50f, 0.82f),  // Arm A (cobalt blue)
-            glm::vec3(0.88f, 0.62f, 0.10f),  // Arm B (gold)
-            glm::vec3(0.16f, 0.17f, 0.20f),  // Tail feeder (charcoal)
-        };
-        const std::array<const char*, 3> jawNames = {"arm_A", "arm_B", "tail"};
-        for (size_t g = 0; g < sim->grippers().size(); ++g)
-        {
-            std::array<polyscope::SurfaceMesh*, 2> pair{};
-            for (int side = 0; side < 2; ++side)
-                pair[side] = addOrientedBox(std::string(jawNames[g % 3]) + "_f" + std::to_string(side), Vec3::Zero(),
-                                            Vec3::Ones(), Mat3::Identity(), jawColors[g % 3]);
-            jawMeshes.push_back(pair);
-        }
+        const auto bases = handoverFrankaBases();
+        const auto targets = handoverFrankaTargetsAt(*sim, 0.0);
+        registerPolyscopeFranka("franka_A", bases[0], targets[0]);
+        registerPolyscopeFranka("franka_B", bases[1], targets[1]);
+        jawMeshes.push_back(makeHiddenPair("armA_hidden"));
+        jawMeshes.push_back(makeHiddenPair("armB_hidden"));
+        jawMeshes.push_back(makeTailPair());
     }
     else if (!sim->grippers().empty())
     {
@@ -557,10 +579,10 @@ void resetScene()
     }
     else if (sceneIndex == kHandoverScene)
     {
-        polyscope::state::boundingBox = {glm::vec3(-0.75f, -0.12f, -0.034f), glm::vec3(0.8f, 0.1f, 0.05f)};
-        polyscope::state::lengthScale = 1.0f;
-        const glm::vec3 center(0.28f, 0.0f, 0.0f);
-        polyscope::view::lookAt(center + 0.65f * glm::vec3(0.0f, -0.45f, 0.9f), center);
+        polyscope::state::boundingBox = {glm::vec3(-0.35f, -0.25f, -0.05f), glm::vec3(0.85f, 0.65f, 0.75f)};
+        polyscope::state::lengthScale = 1.3f;
+        const glm::vec3 center(0.25f, 0.08f, 0.14f);
+        polyscope::view::lookAt(glm::vec3(0.25f, -0.96f, 0.96f), center);
     }
     else if (sceneIndex == kFrankaScene)
     {

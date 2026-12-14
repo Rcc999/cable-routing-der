@@ -389,18 +389,19 @@ std::unique_ptr<Simulator> makeGripperHandover(const SceneSettings& settings, co
                                                              neededLength(TautRoute(feed, tipWait, pegs)));
     const int n = static_cast<int>(std::lround(length / 0.0075)) + 1;
 
-    // Gripper A grasps 3 edges behind the tip so a clean ~22.5 mm stub protrudes for Gripper B.
-    const int stubEdges = 3;
+    // Gripper A grasps 8 edges (~60 mm) behind the tip so two full-size Franka Panda Hands
+    // hold the cable side-by-side during dual hold with clear visible cable between them.
+    const int stubEdges = 8;
     const int nodeA = n - 1 - stubEdges;
     const double lEdge = length / (n - 1);
     const double stub = stubEdges * lEdge;
     const double lengthA = length - stub;
 
-    const Vec2 startA = feed + Vec2(0.03, 0.0);
+    const Vec2 startA = feed + Vec2(0.025, 0.0);
     const Rod rod = Rod::straight(onBoard(startA - Vec2(lengthA, 0.0), r), onBoard(startA + Vec2(stub, 0.0), r), n,
                                   settings.material);
 
-    // grippers()[0] = Gripper A (left arm), grippers()[1] = Gripper B (right arm), grippers()[2] = Tail feeder.
+    // grippers()[0] = Gripper A (left Panda), grippers()[1] = Gripper B (right Panda), grippers()[2] = Tail feeder.
     Gripper gripperA(nodeA, nodeA + 1, nodeA, rod.restEdgeLength(nodeA));
     Gripper gripperB(n - 1, n - 2, n - 2, rod.restEdgeLength(n - 2));
     Gripper tail(0, 1, 0, rod.restEdgeLength(0));
@@ -411,8 +412,8 @@ std::unique_ptr<Simulator> makeGripperHandover(const SceneSettings& settings, co
     guidePosts.push_back({clipEntry, r + 0.004, -1});
     const TautRoute guide(startA, tipWait, guidePosts);
 
-    // Hand-over happens on the long straight span between Peg 2 and Peg 3.
-    const double sHandoverTip = guide.contactStart(2) - 0.020;
+    // Hand-over happens on the ~110 mm straight span between Peg 2 and Peg 3.
+    const double sHandoverTip = guide.contactStart(2) - 0.012;
     const double sHandoverA = sHandoverTip - stub;
 
     const auto smoothstep = [](double x) { return x * x * (3.0 - 2.0 * x); };
@@ -693,6 +694,112 @@ FrankaTarget frankaTargetAt(const Simulator& sim, double time, const Vec3& board
         out.fingerOpen = openU * maxOpen;
     }
     return out;
+}
+
+std::array<franka::Pose, 2> handoverFrankaBases(const Vec3& boardOffset)
+{
+    const Mat3 faceBoard = Eigen::AngleAxisd(-0.5 * std::numbers::pi, Vec3::UnitZ()).toRotationMatrix();
+    franka::Pose leftBase{boardOffset + Vec3(-0.04, 0.46, -0.034), faceBoard};
+    franka::Pose rightBase{boardOffset + Vec3(0.54, 0.46, -0.034), faceBoard};
+    return {leftBase, rightBase};
+}
+
+std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double time, const Vec3& boardOffset)
+{
+    const auto smoothstep = [](double x)
+    {
+        x = std::clamp(x, 0.0, 1.0);
+        return x * x * (3.0 - 2.0 * x);
+    };
+    // Tilt the Panda Hand by `leanRad` around its finger-opening axis (local Y) so the bulky wrists
+    // lean away from each other in a clean V during the hand-over while fingers stay parallel to the cable.
+    const auto leanedGrasp = [](const Vec3& backTangent, double leanRad) -> Mat3
+    {
+        return franka::topDownGraspRotation(backTangent) *
+               Eigen::AngleAxisd(leanRad, Vec3::UnitY()).toRotationMatrix();
+    };
+
+    const Gripper& gA = sim.grippers()[0];
+    const Gripper& gB = sim.grippers()[1];
+    const double maxOpen = 0.020;
+    const double leanHandover = 0.42;  // ~24 deg outward wrist lean for crisp dual-arm clearance
+
+    // --- Left Panda (Arm A): routes Pegs 1 & 2, leans left for hand-over, then retracts left-rear ---
+    FrankaTarget targetA;
+    if (time < kHandoverTimeline.releaseA)
+    {
+        const GripperWaypoint wp = gA.evaluate(time);
+        const double leanA = 0.16 + (leanHandover - 0.16) * smoothstep((time - 1.8) / 1.0);
+        targetA.tcp.position = wp.position;
+        targetA.tcp.rotation = leanedGrasp(-wp.tangent, +leanA);
+        targetA.fingerOpen = 0.0;
+    }
+    else
+    {
+        const GripperWaypoint rel = gA.evaluate(kHandoverTimeline.releaseA);
+        const double since = time - kHandoverTimeline.releaseA;
+        const double openU = smoothstep(since / 0.25);
+        const double liftU = smoothstep((since - 0.22) / 1.15);
+        const Vec3 mid = rel.position + Vec3(-0.07, 0.04, 0.15);
+        const Vec3 homeA = boardOffset + Vec3(-0.04, 0.14, 0.26);
+        targetA.tcp.position = (1.0 - liftU) * (1.0 - liftU) * rel.position + 2.0 * (1.0 - liftU) * liftU * mid +
+                               liftU * liftU * homeA;
+        targetA.tcp.rotation = leanedGrasp(-rel.tangent, +(1.0 - liftU) * leanHandover);
+        targetA.fingerOpen = openU * maxOpen;
+    }
+
+    // --- Right Panda (Arm B): hovers right-rear, descends leaned right onto tip, routes Pegs 3 & 4 + U-clip ---
+    FrankaTarget targetB;
+    const GripperWaypoint graspWp = gB.evaluate(kHandoverTimeline.graspB);
+    const Vec3 homeB = boardOffset + Vec3(0.48, 0.14, 0.26);
+    const double approachStart = kHandoverTimeline.graspB - 1.15;
+    const double closeStart = kHandoverTimeline.graspB - 0.22;
+
+    if (time < approachStart)
+    {
+        targetB.tcp.position = homeB;
+        targetB.tcp.rotation = leanedGrasp(graspWp.tangent, -leanHandover);
+        targetB.fingerOpen = maxOpen;
+    }
+    else if (time < closeStart)
+    {
+        const double u = smoothstep((time - approachStart) / (closeStart - approachStart));
+        const Vec3 mid = graspWp.position + Vec3(0.06, 0.03, 0.13);
+        targetB.tcp.position =
+            (1.0 - u) * (1.0 - u) * homeB + 2.0 * (1.0 - u) * u * mid + u * u * graspWp.position;
+        targetB.tcp.rotation = leanedGrasp(graspWp.tangent, -leanHandover);
+        targetB.fingerOpen = maxOpen;
+    }
+    else if (time < kHandoverTimeline.graspB)
+    {
+        const double u = smoothstep((time - closeStart) / (kHandoverTimeline.graspB - closeStart));
+        targetB.tcp.position = graspWp.position;
+        targetB.tcp.rotation = leanedGrasp(graspWp.tangent, -leanHandover);
+        targetB.fingerOpen = (1.0 - u) * maxOpen;
+    }
+    else if (time < kHandoverTimeline.released)
+    {
+        const GripperWaypoint wp = gB.evaluate(time);
+        // Smoothly straighten wrist from -24 deg back to vertical after Arm A releases.
+        const double straighten = smoothstep((time - kHandoverTimeline.releaseA) / 1.2);
+        targetB.tcp.position = wp.position;
+        targetB.tcp.rotation = leanedGrasp(wp.tangent, -(1.0 - straighten) * leanHandover);
+        targetB.fingerOpen = 0.0;
+    }
+    else
+    {
+        const GripperWaypoint rel = gB.evaluate(kHandoverTimeline.released);
+        const double since = time - kHandoverTimeline.released;
+        const double openU = smoothstep(since / 0.25);
+        const double liftU = smoothstep((since - 0.22) / 1.05);
+        const Vec3 mid = rel.position + Vec3(0.0, 0.04, 0.12);
+        targetB.tcp.position =
+            (1.0 - liftU) * (1.0 - liftU) * rel.position + 2.0 * (1.0 - liftU) * liftU * mid + liftU * liftU * homeB;
+        targetB.tcp.rotation = franka::topDownGraspRotation(rel.tangent);
+        targetB.fingerOpen = openU * maxOpen;
+    }
+
+    return {targetA, targetB};
 }
 
 namespace

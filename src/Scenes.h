@@ -111,6 +111,11 @@ struct FrankaTarget
 std::unique_ptr<Simulator> makeFrankaRouting(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
 FrankaTarget frankaTargetAt(const Simulator& sim, double time, const Vec3& boardOffset = Vec3::Zero());
 
+// Dual-Franka base placements and per-frame TCP targets for the two-gripper hand-over scene.
+std::array<franka::Pose, 2> handoverFrankaBases(const Vec3& boardOffset = Vec3::Zero());
+std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double time,
+                                                    const Vec3& boardOffset = Vec3::Zero());
+
 // Overhand knot (zero gravity): a cable tied into a loose overhand knot. Two grippers pull its
 // ends apart along x until kKnotPullEnd and the knot tightens. Without self-contact the strands
 // pass through each other and the knot falls apart into a plain arc.

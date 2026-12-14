@@ -25,7 +25,7 @@ mode="${1:-stills}"
 
 ensure_exported() {
     local scene="$1"
-    if [ "$scene" = "franka" ] && [ ! -f "$ROOT/blender/assets/franka_panda/panda.xml" ]; then
+    if { [ "$scene" = "franka" ] || [ "$scene" = "handover" ]; } && [ ! -f "$ROOT/blender/assets/franka_panda/panda.xml" ]; then
         "$ROOT/blender/fetch_franka_assets.sh"
     fi
     local json="$OUT/cache/${scene}.json"
