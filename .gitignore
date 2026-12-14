@@ -17,6 +17,7 @@ imgui.ini
 
 # Simulation output (frames, meshes, videos for rendering)
 output/
+blender/assets/
 *.mp4
 *.obj
 *.ply

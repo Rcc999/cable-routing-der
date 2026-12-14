@@ -15,6 +15,7 @@ import json
 import math
 import os
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -240,197 +241,107 @@ def rot3_to_matrix(rot: list[list[float]]) -> Matrix:
 
 
 class FrankaArmRig:
-    """Detailed procedural 7-DOF Franka Emika Panda + Panda Hand driven by exact DH transforms."""
+    """Official 7-DOF Franka Emika Panda CAD rig loaded from MuJoCo Menagerie OBJ assets + panda.xml."""
 
     def __init__(self, cable_radius: float) -> None:
         self.cable_radius = cable_radius
-        self.mat_white = make_principled_material("PandaWhite", (0.84, 0.85, 0.87), metallic=0.04, roughness=0.22, coat=0.55)
-        self.mat_black = make_principled_material("PandaBlack", (0.04, 0.045, 0.052), metallic=0.28, roughness=0.36)
-        self.mat_silver = make_principled_material("PandaSilver", (0.62, 0.65, 0.70), metallic=0.92, roughness=0.20)
-        self.mat_rubber = make_principled_material("PandaRubber", (0.03, 0.03, 0.035), metallic=0.0, roughness=0.85)
+        assets_dir = Path(__file__).resolve().parent / "assets" / "franka_panda"
+        xml_path = assets_dir / "panda.xml"
+        if not xml_path.exists():
+            raise FileNotFoundError(
+                f"Official Franka Panda assets not found at {assets_dir}. "
+                "Run ./blender/fetch_franka_assets.sh first."
+            )
 
-        # Signature Franka blue status LED ring
-        self.mat_led = bpy.data.materials.new(name="PandaBlueLED")
-        if self.mat_led.node_tree is None:
-            self.mat_led.use_nodes = True
-        bsdf = self.mat_led.node_tree.nodes.get("Principled BSDF")
-        bsdf.inputs["Base Color"].default_value = (0.05, 0.45, 0.98, 1.0)
-        if "Emission Color" in bsdf.inputs:
-            bsdf.inputs["Emission Color"].default_value = (0.08, 0.55, 1.0, 1.0)
-            bsdf.inputs["Emission Strength"].default_value = 3.5
+        # Photorealistic AgX studio materials matching the real Franka Emika Panda finish
+        mats: dict[str, bpy.types.Material] = {
+            "white": make_principled_material("PandaWhite", (0.86, 0.87, 0.89), metallic=0.04, roughness=0.22, coat=0.45),
+            "off_white": make_principled_material("PandaOffWhite", (0.72, 0.75, 0.77), metallic=0.10, roughness=0.28, coat=0.25),
+            "black": make_principled_material("PandaBlack", (0.045, 0.048, 0.055), metallic=0.22, roughness=0.36),
+            "light_blue": make_principled_material("PandaBlue", (0.02, 0.34, 0.72), metallic=0.05, roughness=0.25, coat=0.40),
+            "green": make_principled_material("PandaGreenLED", (0.05, 0.85, 0.15), metallic=0.0, roughness=0.20),
+        }
+        # Subtle emissive glow on the Panda status LEDs
+        for led_name, col, strength in (
+            ("green", (0.08, 0.95, 0.22, 1.0), 4.0),
+            ("light_blue", (0.04, 0.48, 0.98, 1.0), 1.8),
+        ):
+            bsdf = mats[led_name].node_tree.nodes.get("Principled BSDF")
+            if "Emission Color" in bsdf.inputs:
+                bsdf.inputs["Emission Color"].default_value = col
+                bsdf.inputs["Emission Strength"].default_value = strength
 
-        # Reusable primitive builders (unit height along Z, centered at origin)
-        def cyl(name: str, r: float, mat: bpy.types.Material, verts: int = 40) -> bpy.types.Object:
-            bpy.ops.mesh.primitive_cylinder_add(vertices=verts, radius=r, depth=1.0)
-            obj = bpy.context.active_object
-            obj.name = f"Panda_{name}"
-            obj.data.materials.append(mat)
-            for poly in obj.data.polygons:
-                poly.use_smooth = True
-            es = obj.modifiers.new("EdgeSplit", "EDGE_SPLIT")
-            es.split_angle = math.radians(35.0)
-            return obj
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
 
-        def sphere(name: str, r: float, mat: bpy.types.Material) -> bpy.types.Object:
-            bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=r)
-            obj = bpy.context.active_object
-            obj.name = f"Panda_{name}"
-            obj.data.materials.append(mat)
-            for poly in obj.data.polygons:
-                poly.use_smooth = True
-            return obj
+        # Map mesh name -> .obj filename
+        mesh_files: dict[str, Path] = {}
+        for m in root.findall(".//asset/mesh"):
+            fn = m.attrib.get("file", "")
+            if not fn.endswith(".obj"):
+                continue
+            name = m.attrib.get("name", Path(fn).stem)
+            mesh_files[name] = assets_dir / fn
 
-        def box(name: str, half: list[float], mat: bpy.types.Material, bevel: float = 0.002) -> bpy.types.Object:
-            return add_beveled_box(f"Panda_{name}", [0.0, 0.0, 0.0], half, None, mat, bevel_width=bevel)
-
-        # Base pedestal & Link 0/1
-        self.base_plate = cyl("BasePlate", 0.095, self.mat_black, 48)
-        self.base_lower = cyl("BaseLower", 0.068, self.mat_white, 44)
-        self.base_led = cyl("BaseLED", 0.0695, self.mat_led, 44)
-        self.j1_collar = cyl("J1Collar", 0.063, self.mat_black, 44)
-        self.base_upper = cyl("BaseUpper", 0.061, self.mat_white, 44)
-
-        # Shoulder Joint 2 drum + caps
-        self.j2_drum = cyl("J2Drum", 0.062, self.mat_black, 44)
-        self.j2_cap_a = cyl("J2CapA", 0.056, self.mat_white, 40)
-        self.j2_cap_b = cyl("J2CapB", 0.056, self.mat_white, 40)
-
-        # Upper arm (Link 2-3)
-        self.upper_a = cyl("UpperArmA", 0.053, self.mat_white)
-        self.j3_collar = cyl("J3Collar", 0.0545, self.mat_black)
-        self.upper_b = cyl("UpperArmB", 0.049, self.mat_white)
-        self.elbow_sphere_a = sphere("ElbowSphereA", 0.049, self.mat_white)
-
-        # Elbow offset & Joint 4 drum
-        self.elbow_bridge = cyl("ElbowBridge", 0.047, self.mat_white)
-        self.j4_drum = cyl("J4Drum", 0.055, self.mat_black, 44)
-        self.j4_cap_a = cyl("J4CapA", 0.049, self.mat_white, 40)
-        self.j4_cap_b = cyl("J4CapB", 0.049, self.mat_white, 40)
-
-        # Forearm (Link 4-5) with signature Panda reverse offset
-        self.forearm_offset = cyl("ForearmOffset", 0.045, self.mat_white)
-        self.forearm_knee = sphere("ForearmKnee", 0.045, self.mat_white)
-        self.forearm_a = cyl("ForearmA", 0.044, self.mat_white)
-        self.j5_collar = cyl("J5Collar", 0.0455, self.mat_black)
-        self.forearm_b = cyl("ForearmB", 0.039, self.mat_white)
-
-        # Wrist Joint 6 drum + bridge to Joint 7
-        self.j6_drum = cyl("J6Drum", 0.044, self.mat_black, 40)
-        self.j6_cap_a = cyl("J6CapA", 0.039, self.mat_white, 36)
-        self.j6_cap_b = cyl("J6CapB", 0.039, self.mat_white, 36)
-        self.wrist_bridge = cyl("WristBridge", 0.037, self.mat_white)
-        self.wrist_sphere = sphere("WristSphere", 0.037, self.mat_white)
-
-        # Wrist Joint 7 + ISO flange
-        self.wrist_top = cyl("WristTop", 0.037, self.mat_white)
-        self.j7_collar = cyl("J7Collar", 0.0385, self.mat_black)
-        self.wrist_flange = cyl("Flange", 0.035, self.mat_silver)
-
-        # Franka Panda Hand + sliding parallel fingers + rubber pads
-        self.hand_body = box("HandBody", [0.019, 0.056, 0.027], self.mat_white, bevel=0.005)
-        self.hand_rail = box("HandRail", [0.015, 0.053, 0.004], self.mat_black, bevel=0.001)
-        self.finger_half_y = 0.0032
-        self.fingers = [
-            box("FingerL", [0.0085, self.finger_half_y, 0.027], self.mat_silver, bevel=0.0008),
-            box("FingerR", [0.0085, self.finger_half_y, 0.027], self.mat_silver, bevel=0.0008),
-        ]
-        self.pads = [
-            box("PadL", [0.0080, 0.0010, 0.009], self.mat_rubber, bevel=0.0003),
-            box("PadR", [0.0080, 0.0010, 0.009], self.mat_rubber, bevel=0.0003),
+        self.bodies: dict[str, bpy.types.Object] = {}
+        target_bodies = [
+            "link0", "link1", "link2", "link3", "link4", "link5", "link6", "link7",
+            "hand", "left_finger", "right_finger",
         ]
 
-    @staticmethod
-    def _place_span(obj: bpy.types.Object, p0: Vector, p1: Vector) -> None:
-        v = p1 - p0
-        length = v.length
-        if length < 1e-7:
-            return
-        mid = 0.5 * (p0 + p1)
-        rot = Vector((0.0, 0.0, 1.0)).rotation_difference(v.normalized()).to_matrix().to_4x4()
-        scale = Matrix.Diagonal((1.0, 1.0, length, 1.0))
-        obj.matrix_world = Matrix.Translation(mid) @ rot @ scale
+        # Import each official visual OBJ mesh directly into its body Empty (preserving native Z-up CAD normals)
+        for body_elem in root.findall(".//worldbody//body"):
+            bname = body_elem.attrib.get("name", "")
+            if bname not in target_bodies:
+                continue
 
-    @staticmethod
-    def _place_drum(drum: bpy.types.Object, cap_a: bpy.types.Object, cap_b: bpy.types.Object,
-                    center: Vector, axis: Vector, half_len: float) -> None:
-        a = axis.normalized()
-        FrankaArmRig._place_span(drum, center - half_len * a, center + half_len * a)
-        FrankaArmRig._place_span(cap_a, center + half_len * a, center + (half_len + 0.007) * a)
-        FrankaArmRig._place_span(cap_b, center - (half_len + 0.007) * a, center - half_len * a)
+            parent = bpy.data.objects.new(f"Panda_{bname}", None)
+            bpy.context.scene.collection.objects.link(parent)
+            self.bodies[bname] = parent
+
+            for geom in body_elem.findall("geom"):
+                if geom.attrib.get("class") != "visual":
+                    continue
+                mname = geom.attrib.get("mesh", "")
+                mat_name = geom.attrib.get("material", "white")
+                obj_path = mesh_files.get(mname)
+                if obj_path is None or not obj_path.exists():
+                    continue
+
+                bpy.ops.wm.obj_import(
+                    filepath=str(obj_path),
+                    forward_axis="Y",
+                    up_axis="Z",
+                )
+                for imported in list(bpy.context.selected_objects):
+                    imported.name = f"Panda_{bname}_{mname}"
+                    imported.parent = parent
+                    imported.data.materials.clear()
+                    imported.data.materials.append(mats.get(mat_name, mats["white"]))
+                    for poly in imported.data.polygons:
+                        poly.use_smooth = True
 
     def update(self, franka_frame: dict[str, Any]) -> None:
         tfs = franka_frame["transforms"]
         finger_open = float(franka_frame["finger_open"])
 
-        pos = [Vector(t["pos"]) for t in tfs]
-        R = [rot3_to_matrix(t["rot"]) for t in tfs]
-        x_ax = [Vector((m[0][0], m[1][0], m[2][0])).normalized() for m in R]
-        y_ax = [Vector((m[0][1], m[1][1], m[2][1])).normalized() for m in R]
-        z_ax = [Vector((m[0][2], m[1][2], m[2][2])).normalized() for m in R]
+        def world_mat(idx: int) -> Matrix:
+            return Matrix.Translation(Vector(tfs[idx]["pos"])) @ rot3_to_matrix(tfs[idx]["rot"])
 
-        # Base & Link 1
-        p0, z0 = pos[0], z_ax[0]
-        self._place_span(self.base_plate, p0, p0 + 0.018 * z0)
-        self._place_span(self.base_lower, p0 + 0.018 * z0, p0 + 0.160 * z0)
-        self._place_span(self.base_led, p0 + 0.160 * z0, p0 + 0.168 * z0)
-        self._place_span(self.j1_collar, p0 + 0.168 * z0, p0 + 0.212 * z0)
-        self._place_span(self.base_upper, p0 + 0.212 * z0, pos[1])
+        # link0 .. link7 match T[0] .. T[7] identically to the modified-DH convention in panda.xml
+        for k in range(8):
+            self.bodies[f"link{k}"].matrix_world = world_mat(k)
 
-        # Shoulder Joint 2
-        self._place_drum(self.j2_drum, self.j2_cap_a, self.j2_cap_b, pos[2], z_ax[2], 0.066)
+        # hand sits at flange T[8] rotated -pi/4 about Z (identical to T[9] shifted -0.1034 along Z)
+        M_hand = world_mat(8) @ Matrix.Rotation(-0.25 * math.pi, 4, "Z")
+        self.bodies["hand"].matrix_world = M_hand
 
-        # Upper arm (pos[2] -> pos[3])
-        u_dir = (pos[3] - pos[2]).normalized()
-        u_len = (pos[3] - pos[2]).length
-        self._place_span(self.upper_a, pos[2], pos[2] + 0.44 * u_len * u_dir)
-        self._place_span(self.j3_collar, pos[2] + 0.44 * u_len * u_dir, pos[2] + 0.56 * u_len * u_dir)
-        self._place_span(self.upper_b, pos[2] + 0.56 * u_len * u_dir, pos[3])
-        self.elbow_sphere_a.location = pos[3]
-
-        # Elbow offset (pos[3] -> pos[4]) & Joint 4
-        self._place_span(self.elbow_bridge, pos[3], pos[4])
-        self._place_drum(self.j4_drum, self.j4_cap_a, self.j4_cap_b, pos[4], z_ax[4], 0.060)
-
-        # Forearm: pos[4] -> knee -> pos[5]
-        p_knee = pos[5] - 0.384 * z_ax[5]
-        self._place_span(self.forearm_offset, pos[4], p_knee)
-        self.forearm_knee.location = p_knee
-        f_dir = (pos[5] - p_knee).normalized()
-        f_len = (pos[5] - p_knee).length
-        self._place_span(self.forearm_a, p_knee, p_knee + 0.46 * f_len * f_dir)
-        self._place_span(self.j5_collar, p_knee + 0.46 * f_len * f_dir, p_knee + 0.56 * f_len * f_dir)
-        self._place_span(self.forearm_b, p_knee + 0.56 * f_len * f_dir, pos[5])
-
-        # Wrist Joint 6 & bridge pos[6] -> pos[7]
-        self._place_drum(self.j6_drum, self.j6_cap_a, self.j6_cap_b, pos[6], z_ax[6], 0.048)
-        self._place_span(self.wrist_bridge, pos[6], pos[7])
-        self.wrist_sphere.location = pos[7]
-
-        # Joint 7 & ISO flange (pos[7] -> pos[8])
-        w_dir = (pos[8] - pos[7]).normalized()
-        w_len = (pos[8] - pos[7]).length
-        self._place_span(self.wrist_top, pos[7], pos[7] + 0.55 * w_len * w_dir)
-        self._place_span(self.j7_collar, pos[7] + 0.55 * w_len * w_dir, pos[7] + 0.85 * w_len * w_dir)
-        self._place_span(self.wrist_flange, pos[7] + 0.85 * w_len * w_dir, pos[8])
-
-        # Franka Panda Hand (aligned with T[9] frame: +Z down from flange pos[8] to TCP pos[9], +Y finger opening)
-        R_hand = R[9]
-        p_flange = pos[8]
-        p_tcp = pos[9]
-        z_hand = z_ax[9]
-        y_hand = y_ax[9]
-
-        self.hand_body.matrix_world = Matrix.Translation(p_flange + 0.028 * z_hand) @ R_hand
-        self.hand_rail.matrix_world = Matrix.Translation(p_flange + 0.056 * z_hand) @ R_hand
-
-        # Fingers extend from bottom of rail down right around the TCP cable center
-        finger_z = p_tcp - 0.023 * z_hand
-        pad_z = p_tcp - 0.002 * z_hand
-        for side, sign in enumerate((1.0, -1.0)):
-            lat = sign * (self.cable_radius + self.finger_half_y + finger_open) * y_hand
-            self.fingers[side].matrix_world = Matrix.Translation(finger_z + lat) @ R_hand
-            pad_lat = sign * (self.cable_radius + 0.0010 + finger_open) * y_hand
-            self.pads[side].matrix_world = Matrix.Translation(pad_z + pad_lat) @ R_hand
+        # Official Panda fingers mount at z = +0.0584 in hand frame and slide along +/-Y (max 0.04 m)
+        slide = min(0.04, self.cable_radius + finger_open)
+        self.bodies["left_finger"].matrix_world = M_hand @ Matrix.Translation(Vector((0.0, slide, 0.0584)))
+        self.bodies["right_finger"].matrix_world = (
+            M_hand @ Matrix.Translation(Vector((0.0, -slide, 0.0584))) @ Matrix.Rotation(math.pi, 4, "Z")
+        )
 
 
 def add_beveled_box(
