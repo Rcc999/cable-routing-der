@@ -15,10 +15,14 @@ compile_commands.json
 .polyscope.ini
 imgui.ini
 
-# Simulation output (frames, meshes, videos for rendering)
-output/
+# Simulation output (frames, meshes, caches; keep rendered demo videos tracked)
+output/*
+!output/renders/
+output/renders/*
+!output/renders/videos/
 blender/assets/
 *.mp4
+!output/renders/videos/*.mp4
 *.obj
 *.ply
 screenshot_*.png
