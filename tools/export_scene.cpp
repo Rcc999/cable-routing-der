@@ -15,12 +15,12 @@
 
 #include "Contact.h"
 #include "FrankaIK.h"
+#include "GripperJaws.h"
 #include "Scenes.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -33,28 +33,14 @@
 namespace
 {
 
-struct FingerPose
-{
-    Vec3 center = Vec3::Zero();
-    Mat3 axes = Mat3::Identity();
-};
-
-struct GripperFrame
-{
-    bool visible = false;
-    std::array<FingerPose, 2> fingers;
-};
-
 struct CableFrame
 {
     MatX3 positions;
     MatX3 directors;
-    VecX restCurvature;
 };
 
 struct FrankaFrame
 {
-    bool enabled = false;
     std::array<franka::Mat4, 10> transforms;
     double fingerOpen = 0.0;
 };
@@ -64,7 +50,7 @@ struct FrameData
     double time = 0.0;
     double retractSink = 0.0;
     std::vector<CableFrame> cables;
-    std::vector<GripperFrame> grippers;
+    std::vector<JawPose> grippers;
     std::vector<FrankaFrame> frankas;
 };
 
@@ -112,7 +98,7 @@ struct GripperDef
 {
     std::string name;
     std::array<double, 3> color = {0.15, 0.15, 0.17};
-    Vec3 half = Vec3(0.005, 0.0015, 0.010);
+    Vec3 half = kJawHalf;
 };
 
 struct ExportData
@@ -132,55 +118,6 @@ struct ExportData
     double frankaCableRadius = 0.0025;
     std::vector<FrameData> frames;
 };
-
-// Compute animated two-finger jaw pose with smooth approach before graspTime and lift after releaseTime.
-GripperFrame computeGripperFrame(const Gripper& gripper, double time, double cableRadius, const Vec3& half)
-{
-    double openBefore = 0.0, liftBefore = 0.0;
-    if (std::isfinite(gripper.graspTime()))
-    {
-        const double untilGrasp = std::max(0.0, gripper.graspTime() - time);
-        openBefore = 0.008 * std::min(1.0, untilGrasp / 0.15);
-        liftBefore = 0.15 * std::max(0.0, untilGrasp - 0.15);
-    }
-
-    double openAfter = 0.0, liftAfter = 0.0;
-    if (std::isfinite(gripper.releaseTime()))
-    {
-        const double sinceRelease = std::max(0.0, time - gripper.releaseTime());
-        openAfter = 0.008 * std::min(1.0, sinceRelease / 0.15);
-        liftAfter = 0.15 * std::max(0.0, sinceRelease - 0.15);
-    }
-
-    const double open = std::max(openBefore, openAfter);
-    const double lift = std::max(liftBefore, liftAfter);
-
-    GripperFrame out;
-    out.visible = (lift < 0.06);
-    if (!out.visible)
-        return out;
-
-    const GripperWaypoint at = gripper.evaluate(time);
-    Vec3 tx(at.tangent.x(), at.tangent.y(), 0.0);
-    if (tx.squaredNorm() < 1e-12)
-        tx = Vec3::UnitX();
-    else
-        tx.normalize();
-
-    Mat3 axes;
-    axes.row(0) = tx.transpose();
-    axes.row(2) = Vec3::UnitZ().transpose();
-    axes.row(1) = axes.row(2).cross(axes.row(0));
-
-    for (int side = 0; side < 2; ++side)
-    {
-        const Vec3 sideways = (side == 0 ? 1.0 : -1.0) * (cableRadius + half.y() + open) * axes.row(1).transpose();
-        const Vec3 up(0.0, 0.0, half.z() - 0.8 * cableRadius + lift);
-        out.fingers[side].center = at.position + sideways + up;
-        out.fingers[side].axes = axes;
-    }
-    return out;
-}
 
 void writeVec3(std::ostream& os, const Vec3& v)
 {
@@ -343,9 +280,9 @@ void writeJson(const ExportData& data, const std::string& path)
             for (int side = 0; side < 2; ++side)
             {
                 os << "{\"center\": ";
-                writeVec3(os, gf.fingers[side].center);
+                writeVec3(os, gf.centers[side]);
                 os << ", \"axes\": ";
-                writeMat3(os, gf.fingers[side].axes);
+                writeMat3(os, gf.axes);
                 os << "}" << (side == 0 ? "," : "");
             }
             os << "]}";
@@ -400,7 +337,6 @@ ExportData runHarness()
     const double dt = 1.0 / out.fps;
     const int totalSteps = static_cast<int>(std::lround(kHarnessTimeline.end / dt));
     const int routedFrame = static_cast<int>(std::lround(kHarnessTimeline.released / dt)) - 1;
-    const Vec3 jawHalf(0.005, 0.0015, 0.010);
 
     std::array<std::unique_ptr<Simulator>, 3> sims;
     for (int k = 0; k < 3; ++k)
@@ -424,13 +360,13 @@ ExportData runHarness()
 
         out.cables.push_back({tag, s.material.radius, colors[k], {0.96, 0.96, 0.98}, false, routedFrame,
                               sims[k]->rod().numNodes()});
-        out.grippers.push_back({"tip_" + tag, {0.14, 0.15, 0.18}, jawHalf});
-        out.grippers.push_back({"tail_" + tag, {0.14, 0.15, 0.18}, jawHalf});
+        out.grippers.push_back({"tip_" + tag, {0.14, 0.15, 0.18}});
+        out.grippers.push_back({"tail_" + tag, {0.14, 0.15, 0.18}});
     }
 
     // Run the 3 boards in parallel and store per-frame snapshots.
     std::array<std::vector<CableFrame>, 3> cableFrames;
-    std::array<std::vector<std::array<GripperFrame, 2>>, 3> gripFrames;
+    std::array<std::vector<std::array<JawPose, 2>>, 3> gripFrames;
     for (int k = 0; k < 3; ++k)
     {
         cableFrames[k].resize(totalSteps + 1);
@@ -449,10 +385,9 @@ ExportData runHarness()
                 {
                     if (s > 0)
                         sim.step();
-                    cableFrames[k][s] = {sim.rod().positions(), sim.rod().materialDirectors(),
-                                         sim.rod().restCurvatureMagnitudes()};
-                    gripFrames[k][s][0] = computeGripperFrame(sim.grippers()[0], sim.time(), r, jawHalf);
-                    gripFrames[k][s][1] = computeGripperFrame(sim.grippers()[1], sim.time(), r, jawHalf);
+                    cableFrames[k][s] = {sim.rod().positions(), sim.rod().materialDirectors()};
+                    gripFrames[k][s][0] = jawPose(sim.grippers()[0], sim.time(), r);
+                    gripFrames[k][s][1] = jawPose(sim.grippers()[1], sim.time(), r);
                 }
             });
     }
@@ -496,7 +431,6 @@ ExportData runHandover()
 
     const double dt = 1.0 / out.fps;
     const int totalSteps = static_cast<int>(std::lround(kHandoverTimeline.end / dt));
-    const Vec3 jawHalf(0.005, 0.0015, 0.010);
 
     auto sim = makeGripperHandover(s);
     sim->timeStep = dt;
@@ -511,7 +445,7 @@ ExportData runHandover()
     out.cables.push_back({"Cable", s.material.radius, {0.88, 0.30, 0.03}, {0.96, 0.96, 0.98}, false, -1,
                           sim->rod().numNodes()});
     // Tail feeder stays a compact fixture jaw on the left; Arms A and B are full Franka Panda robots.
-    out.grippers.push_back({"tail", {0.10, 0.11, 0.14}, jawHalf});
+    out.grippers.push_back({"tail", {0.10, 0.11, 0.14}});
 
     const auto bases = handoverFrankaBases();
     const auto initTargets = handoverFrankaTargetsAt(*sim, 0.0);
@@ -530,13 +464,12 @@ ExportData runHandover()
         const auto targets = handoverFrankaTargetsAt(*sim, sim->time());
         FrameData& fr = out.frames[step];
         fr.time = sim->time();
-        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
-        fr.grippers.push_back(computeGripperFrame(sim->grippers()[2], sim->time(), r, jawHalf));
+        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors()});
+        fr.grippers.push_back(jawPose(sim->grippers()[2], sim->time(), r));
         fr.frankas.resize(2);
         for (int a = 0; a < 2; ++a)
         {
             qArms[a] = franka::solveIK(targets[a].tcp, qArms[a], bases[a]);
-            fr.frankas[a].enabled = true;
             fr.frankas[a].transforms = franka::forwardKinematics(qArms[a], bases[a]);
             fr.frankas[a].fingerOpen = targets[a].fingerOpen;
         }
@@ -570,7 +503,7 @@ ExportData runKnot(bool withSelfContact)
             sim->step();
         FrameData& fr = out.frames[step];
         fr.time = sim->time();
-        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
+        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors()});
     }
     return out;
 }
@@ -607,7 +540,7 @@ ExportData runTwistLoop()
             sim->step();
         FrameData& fr = out.frames[step];
         fr.time = sim->time();
-        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
+        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors()});
     }
     return out;
 }
@@ -642,7 +575,7 @@ ExportData runRing(double mu, const std::string& name)
             sim->step();
         FrameData& fr = out.frames[step];
         fr.time = sim->time();
-        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
+        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors()});
     }
     return out;
 }
@@ -666,7 +599,6 @@ ExportData runFranka()
 
     const double dt = 1.0 / out.fps;
     const int totalSteps = static_cast<int>(std::lround(kFrankaTimeline.end / dt));
-    const Vec3 jawHalf(0.005, 0.0015, 0.010);
 
     auto sim = makeFrankaRouting(s);
     sim->timeStep = dt;
@@ -681,7 +613,7 @@ ExportData runFranka()
     out.cables.push_back({"Cable", s.material.radius, {0.88, 0.30, 0.03}, {0.96, 0.96, 0.98}, false, -1,
                           sim->rod().numNodes()});
     // Only render the tail feeder gripper as a standalone fixture jaw; the tip is held by the Franka Panda Hand!
-    out.grippers.push_back({"tail", {0.10, 0.11, 0.14}, jawHalf});
+    out.grippers.push_back({"tail", {0.10, 0.11, 0.14}});
 
     const franka::Pose basePose = franka::defaultHarnessBasePose();
     franka::Vec7 qArm = franka::solveIK(frankaTargetAt(*sim, 0.0).tcp, franka::homeJoints(), basePose,
@@ -699,10 +631,9 @@ ExportData runFranka()
 
         FrameData& fr = out.frames[step];
         fr.time = sim->time();
-        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors(), sim->rod().restCurvatureMagnitudes()});
-        fr.grippers.push_back(computeGripperFrame(sim->grippers()[1], sim->time(), r, jawHalf));
+        fr.cables.push_back({sim->rod().positions(), sim->rod().materialDirectors()});
+        fr.grippers.push_back(jawPose(sim->grippers()[1], sim->time(), r));
         FrankaFrame arm;
-        arm.enabled = true;
         arm.transforms = franka::forwardKinematics(qArm, basePose);
         arm.fingerOpen = target.fingerOpen;
         fr.frankas.push_back(arm);

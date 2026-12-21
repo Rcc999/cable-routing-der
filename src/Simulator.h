@@ -56,7 +56,6 @@ public:
 
     double kineticEnergy() const;
     double gravitationalEnergy() const;
-    double elasticEnergy() const;
     double stretchEnergy() const;
     double bendEnergy() const;
     double twistEnergy() const;

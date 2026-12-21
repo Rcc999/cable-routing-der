@@ -21,19 +21,11 @@ include(Dependencies)
 file(GLOB CABLE_CORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(REMOVE_ITEM CABLE_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 
-if(CABLE_CORE_SOURCES)
-    add_library(cable_core STATIC ${CABLE_CORE_SOURCES})
-    set(CABLE_SCOPE PUBLIC)
-else()
-    # Headers only so far.
-    add_library(cable_core INTERFACE)
-    set(CABLE_SCOPE INTERFACE)
-endif()
-
-target_include_directories(cable_core ${CABLE_SCOPE} "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_compile_features(cable_core ${CABLE_SCOPE} cxx_std_20)
-target_link_libraries(cable_core ${CABLE_SCOPE} Eigen3::Eigen TinyAD)
-target_compile_options(cable_core ${CABLE_SCOPE}
+add_library(cable_core STATIC ${CABLE_CORE_SOURCES})
+target_include_directories(cable_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_features(cable_core PUBLIC cxx_std_20)
+target_link_libraries(cable_core PUBLIC Eigen3::Eigen TinyAD)
+target_compile_options(cable_core PUBLIC
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra>
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /bigobj>)
 
@@ -46,10 +38,8 @@ target_link_libraries(cable_sim PRIVATE cable_core polyscope)
 # ---------------------------------------------------------------------------
 # export_scene: headless simulation exporter for offline Blender rendering
 # ---------------------------------------------------------------------------
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/export_scene.cpp")
-    add_executable(export_scene tools/export_scene.cpp)
-    target_link_libraries(export_scene PRIVATE cable_core)
-endif()
+add_executable(export_scene tools/export_scene.cpp)
+target_link_libraries(export_scene PRIVATE cable_core)
 
 # ---------------------------------------------------------------------------
 # Tests: plain executables that return non-zero on failure. Run with ctest.

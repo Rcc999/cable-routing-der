@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -692,7 +691,7 @@ def main() -> None:
         gripper_objs.append(fingers)
 
     # Optional articulated 7-DOF Franka Emika Panda arm(s)
-    num_frankas = int(data.get("num_frankas", 1 if data.get("has_franka", False) else 0))
+    num_frankas = int(data.get("num_frankas", 0))
     franka_rigs: list[FrankaArmRig] = [
         FrankaArmRig(float(data.get("franka_cable_radius", 0.0025)), prefix=f"Panda{idx}")
         for idx in range(num_frankas)
@@ -726,8 +725,7 @@ def main() -> None:
                     f_obj.matrix_world = Matrix.Translation(Vector(pose["center"])) @ rows_to_matrix(pose["axes"])
 
         if franka_rigs:
-            arm_frames = fr.get("frankas") or ([fr["franka"]] if "franka" in fr else [])
-            for rig, arm_fr in zip(franka_rigs, arm_frames):
+            for rig, arm_fr in zip(franka_rigs, fr["frankas"]):
                 rig.update(arm_fr)
 
     frame_indices = parse_frame_list(args, num_frames)

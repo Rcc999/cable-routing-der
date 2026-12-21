@@ -1,5 +1,7 @@
 #pragma once
 
+#include "BoxMesh.h"
+#include "GripperJaws.h"
 #include "Scenes.h"
 #include "ShapeMetrics.h"
 
@@ -198,27 +200,6 @@ private:
         board.notConverged += !sim.lastReport().converged;
     }
 
-    // Corners of a box with the given center, half extents and axes (rows of `axes`).
-    static std::vector<Vec3> boxVertices(const Vec3& center, const Vec3& half, const Mat3& axes)
-    {
-        std::vector<Vec3> v;
-        for (double x : {-1.0, 1.0})
-            for (double y : {-1.0, 1.0})
-                for (double z : {-1.0, 1.0})
-                    v.push_back(center + axes.transpose() * half.cwiseProduct(Vec3(x, y, z)));
-        return v;
-    }
-
-    static polyscope::SurfaceMesh* addBox(const std::string& name, const Vec3& center, const Vec3& half,
-                                          const Mat3& axes, const glm::vec3& color)
-    {
-        const std::vector<std::array<size_t, 4>> faces = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1},
-                                                          {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
-        auto* mesh = polyscope::registerSurfaceMesh(name, boxVertices(center, half, axes), faces);
-        mesh->setSurfaceColor(color);
-        return mesh;
-    }
-
     static polyscope::SurfaceMesh* addPeg(const std::string& name, const Peg& peg)
     {
         constexpr int n = 48;
@@ -298,26 +279,13 @@ private:
         boards_.push_back(std::move(board));
     }
 
-    // Two fingers squeezing the cable. After the release they open and move up out of the way.
     void drawGripper(const Gripper& gripper, double time, const std::array<polyscope::SurfaceMesh*, 2>& fingers) const
     {
-        const double r = settings.material.radius;
-        const double sinceRelease = std::max(0.0, time - gripper.releaseTime());
-        const double open = 0.008 * std::min(1.0, sinceRelease / 0.15);
-        const double lift = 0.15 * std::max(0.0, sinceRelease - 0.15);
-
-        const GripperWaypoint at = gripper.evaluate(time);
-        Mat3 axes;
-        axes.row(0) = Vec3(at.tangent.x(), at.tangent.y(), 0.0).normalized().transpose();
-        axes.row(2) = Vec3::UnitZ().transpose();
-        axes.row(1) = axes.row(2).cross(axes.row(0));
-        const Vec3 half(0.005, 0.0015, 0.010);
+        const JawPose pose = jawPose(gripper, time, settings.material.radius);
         for (int side = 0; side < 2; ++side)
         {
-            const Vec3 sideways = (side == 0 ? 1.0 : -1.0) * (r + half.y() + open) * axes.row(1).transpose();
-            const Vec3 up(0.0, 0.0, half.z() - 0.8 * r + lift);
-            fingers[side]->updateVertexPositions(boxVertices(at.position + sideways + up, half, axes));
-            fingers[side]->setEnabled(lift < 0.06);
+            fingers[side]->updateVertexPositions(boxVertices(pose.centers[side], kJawHalf, pose.axes));
+            fingers[side]->setEnabled(pose.visible);
         }
     }
 

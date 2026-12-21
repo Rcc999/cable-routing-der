@@ -48,8 +48,8 @@ std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings);
 // Harness board: the cable is threaded in a slalom around four pegs, pressed into a U-clip and
 // let go. The cable comes out of a fixed feed guide. Two scripted grippers do the work: one
 // leads the tip through the pegs, the other holds the tail and feeds just enough cable through
-// the guide (clip 1; the U-clip is clip 0). At the end the pegs and the clip retract, which shows how much of the
-// routed shape each material keeps.
+// the guide (clip 1; the U-clip is clip 0). At the end the pegs and the clip retract, which shows
+// how much of the routed shape each material keeps.
 std::unique_ptr<Simulator> makeHarnessBoard(const SceneSettings& settings, const Vec3& boardOffset = Vec3::Zero());
 
 // Cable and friction the harness scene is tuned for: a 5 mm thick, flexible cable.
@@ -68,11 +68,11 @@ struct HarnessTimeline
 inline constexpr HarnessTimeline kHarnessTimeline;
 
 // Two-gripper hand-over on the harness board:
-// Gripper A (grippers()[0], holding 3 edges behind the tip) threads Pegs 1 & 2 and pauses in the
-// hand-over zone. Gripper B (grippers()[1]) descends onto the protruding tip, closes at graspB,
-// both grippers hold the cable together until releaseA, then Gripper A releases and Gripper B
-// threads Pegs 3 & 4 and presses the cable into the U-clip. Tail (grippers()[2]) feeds through
-// the fixed guide.
+// Gripper A (grippers()[0], holding the cable 8 edges behind the tip) threads Pegs 1 & 2 and
+// pauses in the hand-over zone. Gripper B (grippers()[1]) descends onto the protruding tip, closes
+// at graspB, both grippers hold the cable together until releaseA, then Gripper A releases and
+// Gripper B threads Pegs 3 & 4 and presses the cable into the U-clip. Tail (grippers()[2]) feeds
+// through the fixed guide.
 struct HandoverTimeline
 {
     double handoverStart = 2.8;  // Gripper A arrives past Peg 2 and holds steady

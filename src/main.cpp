@@ -2,7 +2,9 @@
 // Polyscope calls `callback` once per frame; when playing, each frame does one
 // simulation step, so with h = 1/60 s the simulation runs in real time.
 
+#include "BoxMesh.h"
 #include "Frames.h"
+#include "GripperJaws.h"
 #include "HarnessView.h"
 #include "Scenes.h"
 
@@ -148,34 +150,10 @@ bool drawTrueRadius()
            sceneIndex == kHandoverScene || sceneIndex == kFrankaScene;
 }
 
-std::vector<Vec3> orientedBoxVerts(const Vec3& center, const Vec3& half, const Mat3& axes)
-{
-    std::vector<Vec3> v;
-    for (double x : {-1.0, 1.0})
-        for (double y : {-1.0, 1.0})
-            for (double z : {-1.0, 1.0})
-                v.push_back(center + axes.transpose() * half.cwiseProduct(Vec3(x, y, z)));
-    return v;
-}
-
-polyscope::SurfaceMesh* addOrientedBox(const std::string& name, const Vec3& center, const Vec3& half, const Mat3& axes,
-                                       const glm::vec3& color)
-{
-    const std::vector<std::array<size_t, 4>> faces = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1},
-                                                      {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
-    auto* mesh = polyscope::registerSurfaceMesh(name, orientedBoxVerts(center, half, axes), faces);
-    mesh->setSurfaceColor(color);
-    return mesh;
-}
-
 void updateJawMeshes()
 {
     if (jawMeshes.size() != sim->grippers().size())
         return;
-
-    const double t = sim->time();
-    const double r = sim->rod().material().radius;
-    const Vec3 half(0.005, 0.0015, 0.010);
 
     for (size_t g = 0; g < sim->grippers().size(); ++g)
     {
@@ -185,38 +163,11 @@ void updateJawMeshes()
             jawMeshes[g][1]->setEnabled(false);
             continue;
         }
-        const Gripper& gripper = sim->grippers()[g];
-        double openBefore = 0.0, liftBefore = 0.0;
-        if (std::isfinite(gripper.graspTime()))
-        {
-            const double untilGrasp = std::max(0.0, gripper.graspTime() - t);
-            openBefore = 0.008 * std::min(1.0, untilGrasp / 0.15);
-            liftBefore = 0.15 * std::max(0.0, untilGrasp - 0.15);
-        }
-        double openAfter = 0.0, liftAfter = 0.0;
-        if (std::isfinite(gripper.releaseTime()))
-        {
-            const double sinceRelease = std::max(0.0, t - gripper.releaseTime());
-            openAfter = 0.008 * std::min(1.0, sinceRelease / 0.15);
-            liftAfter = 0.15 * std::max(0.0, sinceRelease - 0.15);
-        }
-        const double open = std::max(openBefore, openAfter);
-        const double lift = std::max(liftBefore, liftAfter);
-
-        const GripperWaypoint at = gripper.evaluate(t);
-        Vec3 tx(at.tangent.x(), at.tangent.y(), 0.0);
-        tx = (tx.squaredNorm() > 1e-12) ? tx.normalized() : Vec3::UnitX();
-        Mat3 axes;
-        axes.row(0) = tx.transpose();
-        axes.row(2) = Vec3::UnitZ().transpose();
-        axes.row(1) = axes.row(2).cross(axes.row(0));
-
+        const JawPose pose = jawPose(sim->grippers()[g], sim->time(), sim->rod().material().radius);
         for (int side = 0; side < 2; ++side)
         {
-            const Vec3 sideways = (side == 0 ? 1.0 : -1.0) * (r + half.y() + open) * axes.row(1).transpose();
-            const Vec3 up(0.0, 0.0, half.z() - 0.8 * r + lift);
-            jawMeshes[g][side]->updateVertexPositions(orientedBoxVerts(at.position + sideways + up, half, axes));
-            jawMeshes[g][side]->setEnabled(lift < 0.06);
+            jawMeshes[g][side]->updateVertexPositions(boxVertices(pose.centers[side], kJawHalf, pose.axes));
+            jawMeshes[g][side]->setEnabled(pose.visible);
         }
     }
 }
@@ -266,12 +217,12 @@ void updateFrankaMeshes()
         const Vec3 zHand = RHand.col(2);
 
         arm.handBody->updateVertexPositions(
-            orientedBoxVerts(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
+            boxVertices(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
         for (int side = 0; side < 2; ++side)
         {
             const double sign = (side == 0) ? 1.0 : -1.0;
             const Vec3 center = pTcp - 0.023 * zHand + sign * (r + fHalf.y() + targets[a].fingerOpen) * yHand;
-            arm.fingers[side]->updateVertexPositions(orientedBoxVerts(center, fHalf, axes));
+            arm.fingers[side]->updateVertexPositions(boxVertices(center, fHalf, axes));
         }
     }
 }
@@ -313,37 +264,14 @@ void updateCable()
     }
 }
 
-void clearSceneStructures()
-{
-    polyscope::removeStructure("wall", false);
-    polyscope::removeStructure("board", false);
-    polyscope::removeStructure("grippers", false);
-    polyscope::removeStructure("gripper path", false);
-    for (int p = 0; p < 16; ++p)
-    {
-        polyscope::removeStructure("peg_" + std::to_string(p), false);
-        polyscope::removeStructure("ring_" + std::to_string(p), false);
-    }
-    gripperCloud = nullptr;
-}
-
 // Draw scene-specific fixtures: cantilever wall, board, pegs, rings, gripper path.
 void drawFixtures()
 {
-    clearSceneStructures();
-
     if (sceneIndex == 1)
     {
         const double s = 0.1 * settings.length;
         const double t = 0.02 * settings.length;
-        std::vector<Vec3> v;
-        for (double x : {-t, 0.0})
-            for (double y : {-s, s})
-                for (double z : {-s, s})
-                    v.push_back(Vec3(x, y, z));
-        const std::vector<std::array<size_t, 4>> faces = {
-            {0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
-        polyscope::registerSurfaceMesh("wall", v, faces)->setSurfaceColor({0.55, 0.55, 0.55});
+        addBox("wall", Vec3(-0.5 * t, 0.0, 0.0), Vec3(0.5 * t, s, s), Mat3::Identity(), {0.55, 0.55, 0.55});
     }
 
     const ContactScene& cs = sim->contactScene();
@@ -356,22 +284,15 @@ void drawFixtures()
     {
         if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
         {
-            addOrientedBox("board", Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), Mat3::Identity(),
+            addBox("board", Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), Mat3::Identity(),
                            {0.90, 0.91, 0.92});
         }
         else
         {
             const double L = settings.length;
-            const double z0 = cs.board.z;
             const double t = 0.008;
-            std::vector<Vec3> v = {
-                Vec3(-0.15 * L, -0.35 * L, z0 - t), Vec3(1.15 * L, -0.35 * L, z0 - t),
-                Vec3(1.15 * L, 0.65 * L, z0 - t),   Vec3(-0.15 * L, 0.65 * L, z0 - t),
-                Vec3(-0.15 * L, -0.35 * L, z0),     Vec3(1.15 * L, -0.35 * L, z0),
-                Vec3(1.15 * L, 0.65 * L, z0),       Vec3(-0.15 * L, 0.65 * L, z0)};
-            const std::vector<std::array<size_t, 4>> faces = {
-                {0, 3, 2, 1}, {4, 5, 6, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {0, 4, 7, 3}, {1, 2, 6, 5}};
-            polyscope::registerSurfaceMesh("board", v, faces)->setSurfaceColor({0.82, 0.82, 0.80});
+            addBox("board", Vec3(0.5 * L, 0.15 * L, cs.board.z - 0.5 * t), Vec3(0.65 * L, 0.5 * L, 0.5 * t),
+                   Mat3::Identity(), {0.82, 0.82, 0.80});
         }
     }
 
@@ -384,7 +305,7 @@ void drawFixtures()
         {
             const Vec3 center = clip.center + clip.axes.transpose() * clip.plates[k].center;
             const Vec3 half = clip.plates[k].half + Vec3::Constant(clip.wallRadius);
-            addOrientedBox(prefix + std::to_string(c) + "_" + std::to_string(k), center, half, clip.axes, color);
+            addBox(prefix + std::to_string(c) + "_" + std::to_string(k), center, half, clip.axes, color);
         }
     }
 
@@ -402,9 +323,9 @@ void drawFixtures()
         arm.jointCloud = polyscope::registerPointCloud(tag + "_joints", std::vector<Vec3>(4, basePose.position));
         arm.jointCloud->setPointRadius(0.054, false);
         arm.jointCloud->setPointColor({0.14, 0.15, 0.17});
-        arm.handBody = addOrientedBox(tag + "_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
+        arm.handBody = addBox(tag + "_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
         for (int side = 0; side < 2; ++side)
-            arm.fingers[side] = addOrientedBox(tag + "_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+            arm.fingers[side] = addBox(tag + "_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
                                                Mat3::Identity(), {0.42, 0.46, 0.52});
         frankaArms.push_back(arm);
     };
@@ -413,7 +334,7 @@ void drawFixtures()
         std::array<polyscope::SurfaceMesh*, 2> pair{};
         for (int side = 0; side < 2; ++side)
         {
-            pair[side] = addOrientedBox(tag + "_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
+            pair[side] = addBox(tag + "_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
                                         Mat3::Identity(), {0.1, 0.1, 0.1});
             pair[side]->setEnabled(false);
         }
@@ -423,7 +344,7 @@ void drawFixtures()
     {
         std::array<polyscope::SurfaceMesh*, 2> pair{};
         for (int side = 0; side < 2; ++side)
-            pair[side] = addOrientedBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+            pair[side] = addBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
                                         Mat3::Identity(), {0.16, 0.17, 0.20});
         return pair;
     };
@@ -604,7 +525,11 @@ void resetScene()
 void callback()
 {
     const ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
+    // Our panel sits on the right, Polyscope puts its own on the left. Both "Simulation" and
+    // "Structures" start folded, whatever imgui.ini remembers from the last run.
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
+    ImGui::SetWindowCollapsed("Structures", true, ImGuiCond_Once);
     ImGui::Begin("Simulation", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PushItemWidth(ImGui::GetFontSize() * 8.0f);
 
@@ -665,10 +590,6 @@ void callback()
             playing = false;
         harness.statePanel();
 
-        // This panel is wider than the others: keep it on the screen.
-        const float overflow = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - (io.DisplaySize.x - 10.0f);
-        if (overflow > 0.0f)
-            ImGui::SetWindowPos(ImVec2(ImGui::GetWindowPos().x - overflow, ImGui::GetWindowPos().y));
         ImGui::PopItemWidth();
         ImGui::End();
         return;

@@ -70,7 +70,6 @@ public:
     // Rest integrated material curvature kappa_bar_i at node i (0 at endpoints, initialized to zero).
     Vec2 restCurvature(int node) const { return restCurvatures_.row(node).transpose(); }
     void setRestCurvature(int node, const Vec2& kappaBar) { restCurvatures_.row(node) = kappaBar.transpose(); }
-    const MatX2& restCurvatures() const { return restCurvatures_; }
 
     // Physical rest curvature magnitude |kappa_bar_i| / l_i in [1/m] at each node (0 at endpoints).
     VecX restCurvatureMagnitudes() const;

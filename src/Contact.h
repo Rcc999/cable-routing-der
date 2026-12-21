@@ -44,8 +44,6 @@ struct UClip
     double wallHeight = 0.006;     // straight part of the walls above the floor [m]
     double wallRadius = 0.0015;    // half the plate thickness [m]
     bool retracts = true;          // disappears at ContactScene::fixtureRetractTime
-
-    Vec3 sideDir() const { return openDir.cross(forward).normalized(); }
 };
 
 // Rigid closed ring clip: a torus made of round wire. The cable is threaded through the hole and

@@ -217,11 +217,6 @@ double Simulator::gravitationalEnergy() const
     return -gravityForce().dot(rod_.q);
 }
 
-double Simulator::elasticEnergy() const
-{
-    return energy_.value(rod_.q);
-}
-
 double Simulator::stretchEnergy() const
 {
     return energy_.stretchValue(rod_.q);
