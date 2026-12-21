@@ -10,7 +10,7 @@
 //  5. a violently shaken knot (strands moving several diameters per step) does not come untied.
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <Eigen/LU>
 

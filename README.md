@@ -1,207 +1,146 @@
+<div align="center">
+
 # Cable Routing with Discrete Elastic Rods
 
-Plugging a cable into a machine is easy for a person and surprisingly hard for a robot: the cable
-bends, springs back, twists and gets caught on things. This project simulates exactly that. Robot
-grippers pull a flexible cable around pegs and press it into a clip, the way wire harnesses are
-assembled in a factory.
+*Physically-based simulation of robotic cable routing, frictional contact, plastic bending, and self-contact.*
 
-![Three cables of different materials are routed around four pegs, pressed into a clip and released](docs/media/harness.gif)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](CMakeLists.txt)
+[![CMake](https://img.shields.io/badge/CMake-3.25%2B-064F8C?logo=cmake&logoColor=white)](CMakePresets.json)
+[![Blender](https://img.shields.io/badge/Rendering-Blender-E87D0D?logo=blender&logoColor=white)](blender/render_cable.py)
+[![ETH Zürich](https://img.shields.io/badge/ETH%20Z%C3%BCrich-PBS%20Group%20N-1F407A)](docs/Project_Plan_Cable_Routing.pdf)
 
-Here the same job is done with three cables. Once the pegs disappear, you can see what each one is
-made of: the blue cable is elastic and springs back straight, the orange one keeps about half of its
-bend, and the green one stays almost exactly as it was routed.
+<br>
 
-Built by Rayane Charif Chefchaouni, Baudoin Coispeau and Darius Foodeei (Group N) for the course
-Physically-Based Simulation in Computer Graphics at ETH Zürich. The original idea is in the
-[project plan](docs/Project_Plan_Cable_Routing.pdf).
+<img src="docs/media/harness.gif" alt="Three cables routed through pegs and a clip, showing elastic, semi-plastic, and plastic behavior" width="88%">
 
-## Try it
+*Three cables are routed around the same pegs and pressed into a clip. Once the fixtures retract, the elastic cable (blue) springs back straight, the semi-plastic one (orange) keeps about half its bend, and the plastic one (green) holds its shape ([video](output/renders/videos/harness.mp4)).*
 
-You need a C++20 compiler and CMake 3.25 or newer. The first build also needs internet, because it
-downloads the libraries for you.
+</div>
+
+---
+
+## Demos
+
+All previews below are rendered from exported simulation frames in Blender.
+
+### Robotic Routing
+
+| ![Franka Panda pick-and-route](docs/media/franka.gif) | ![Dual-arm hand-over](docs/media/handover.gif) |
+| :---: | :---: |
+| **Single-Arm Routing** ([video](output/renders/videos/franka.mp4))<br>One arm picks up the cable, threads it around the pegs, presses it into the clip, and retracts. | **Two-Arm Hand-Over** ([video](output/renders/videos/handover.mp4))<br>Two arms split the job. The first threads two pegs, hands the cable to the second, and pulls back. |
+
+### Self-Contact & Twist
+
+| ![Overhand knot tightening](docs/media/knot.gif) | ![Twist buckling loop](docs/media/twist_loop.gif) |
+| :---: | :---: |
+| **Overhand Knot** ([video](output/renders/videos/knot.mp4))<br>Pulling both ends tightens the knot. Self-contact stops the cable from passing through itself. | **Twist Buckling** ([video](output/renders/videos/twist_loop.mp4))<br>Twisting a slack cable makes it buckle into a loop. The white stripe makes the twist along the cable visible. |
+
+### Ring Clip Friction
+
+A cable hangs unevenly through a ring and is released:
+
+| ![Ring clip holds with high friction](docs/media/ring_hold.gif) | ![Ring clip slips with low friction](docs/media/ring_slip.gif) |
+| :---: | :---: |
+| **High Friction ($\mu = 0.50$)** ([video](output/renders/videos/ring_hold.mp4))<br>Friction holds the cable in place after release. | **Low Friction ($\mu = 0.10$)** ([video](output/renders/videos/ring_slip.mp4))<br>The heavier side pulls the cable out of the ring. |
+
+The interactive viewer also includes single-peg routing, a cantilever beam, and a hanging cable.
+
+---
+
+## How It Works
+
+The cable is modeled as a **Discrete Elastic Rod** (Bergou et al., 2008 & 2010): a chain of $N$ nodes where each node stores a position $\mathbf{x}_i \in \mathbb{R}^3$ and an edge twist angle $\theta_i$ relative to a time-parallel reference frame.
+
+### Elastic Energy
+
+Three potentials penalize stretching, bending, and twisting (differentiated automatically with TinyAD):
+
+$$E_{\text{stretch}} = \frac{1}{2} E A \sum_{e=0}^{N-2} \left(\frac{\|\mathbf{e}_e\|}{\bar{\ell}_e} - 1\right)^2 \bar{\ell}_e$$
+
+$$E_{\text{bend}} = \sum_{i=1}^{N-2} \frac{B}{4 \bar{\ell}_i} \sum_{j \in \{i-1,\, i\}} \left\|\boldsymbol{\omega}_i^j - \bar{\boldsymbol{\kappa}}_i\right\|^2, \qquad E_{\text{twist}} = \sum_{i=1}^{N-2} \frac{\beta}{2 \bar{\ell}_i} \left(\theta_i - \theta_{i-1} + m_i^{\text{ref}}\right)^2$$
+
+Here $\bar{\ell}_e$ and $\bar{\ell}_i$ are rest edge and node lengths, $\boldsymbol{\omega}_i^j$ is the discrete material curvature, $\bar{\boldsymbol{\kappa}}_i$ is the plastic rest curvature, and $m_i^{\text{ref}}$ is the unwrapped reference twist.
+
+### Implicit Time Stepping
+
+Each step $h$ minimizes the implicit Euler incremental potential using Newton's method:
+
+$$\Phi(\mathbf{q}) = \frac{1}{2h^2} (\mathbf{q} - \hat{\mathbf{q}})^\top \mathbf{M} (\mathbf{q} - \hat{\mathbf{q}}) - \mathbf{f}_g^\top \mathbf{q} + E_{\text{elastic}}(\mathbf{q}) + E_{\text{contact}}(\mathbf{q}) + D_{\text{friction}}(\mathbf{q}), \qquad \hat{\mathbf{q}} = \mathbf{q}^k + h \mathbf{v}^k$$
+
+Step lengths are capped by collision checks so the cable cannot tunnel through pegs, clip walls, rings, or itself.
+
+### Contact, Friction & Plasticity
+
+- **Contact:** Quadratic penalties keep the cable out of pegs, U-clips, rings, the board, and itself.
+- **Friction:** Regularized Coulomb friction uses lagged normal forces $\lambda_c$ from the start of the step:
+  $$D_{\text{friction}}(\mathbf{q}) = \sum_c \mu \lambda_c \left(\sqrt{\|\Delta \mathbf{p}_{c,\perp}\|^2 + \varepsilon_u^2} - \varepsilon_u\right)$$
+- **Plasticity:** When elastic curvature $\|\boldsymbol{\delta}_i\| / \bar{\ell}_i = \|\boldsymbol{\kappa}_i - \bar{\boldsymbol{\kappa}}_i\| / \bar{\ell}_i$ exceeds a yield threshold $\kappa_y$, the rest curvature relaxes exponentially toward the current shape:
+  $$\bar{\boldsymbol{\kappa}}_i \leftarrow \bar{\boldsymbol{\kappa}}_i + \left(1 - e^{-\gamma h}\right) \left(\|\boldsymbol{\delta}_i\| - \kappa_y \bar{\ell}_i\right) \frac{\boldsymbol{\delta}_i}{\|\boldsymbol{\delta}_i\|}$$
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Core["Physics Core\n(src/core)"] --> Scenes["Scenes & Routing\n(src/scenes)"]
+    Scenes --> Viewer["Interactive Viewer\n(src/viewer)"]
+    Scenes --> Export["Scene Exporter\n(tools/export_scene.cpp)"]
+    Export --> Blender["Blender Renderer\n(blender/render_cable.py)"]
+```
+
+```text
+cable-routing-der/
+├── src/
+│   ├── core/              # Rod state, frames, elastic energies, contact, friction, plasticity, solver
+│   ├── scenes/            # Routing paths, Franka IK, and scene setups
+│   └── viewer/            # Interactive Polyscope viewer
+├── tools/                 # Headless exporter for Blender
+├── blender/               # Blender rendering scripts and Franka asset fetcher
+├── output/renders/videos/ # Rendered demo videos
+├── docs/                  # Project plan and README media
+├── cmake/                 # Dependency setup (Eigen, GLFW, Polyscope, TinyAD)
+└── CMakeLists.txt
+```
+
+---
+
+## Quick Start
 
 ```bash
 cmake --preset release
-cmake --build --preset release
+cmake --build --preset release -j
 ./build/cable_sim
 ```
 
-A window opens with the harness board. Unfold the **Simulation** panel on the right and press
-**Play**. In the same panel you can switch to another scene, or change things like stiffness and
-friction and press **Reset** to see what happens.
+Open the **Simulation** panel on the right to pick a scene, press **Play**, or adjust stiffness, friction, and plasticity.
 
-## What you can see
-
-- **Harness board:** the scene from the animation above ([video](output/renders/videos/harness.mp4)).
-- **Gripper hand-over:** two robot arms share the job, and one passes the cable to the other halfway
-  through ([video](output/renders/videos/handover.mp4)).
-- **Franka arm routing:** a single arm picks the cable up and does everything itself
-  ([video](output/renders/videos/franka.mp4)).
-- **Overhand knot:** pull on both ends and the knot tightens. Turn self-contact off and the cable
-  passes through itself, so the knot falls apart ([video](output/renders/videos/knot.mp4)).
-- **Ring clip:** a cable hangs through a ring. With enough friction it stays
-  ([video](output/renders/videos/ring_hold.mp4)), with too little it slides out
-  ([video](output/renders/videos/ring_slip.mp4)).
-- **Twist buckling:** twist a cable far enough and it pops into a loop
-  ([video](output/renders/videos/twist_loop.mp4)).
-
-There are also three simpler scenes (single peg, cantilever and hanging cable), used to build things
-up step by step and to compare with theory.
-
-## How it works
-
-The cable is cut into a chain of short segments, a model called *Discrete Elastic Rods*. Stretching,
-bending or twisting the chain costs energy, and so does pushing it into a peg, a clip or itself. At
-every time step the solver looks for the shape that balances these energies with the cable's inertia,
-gravity and friction. It also limits how far the cable can move in one go, so it cannot jump through
-a peg.
-Soft materials get one extra rule: bend them too far and they remember part of the new shape.
-
-To make sure the result is more than a nice picture, 20 tests compare it with known formulas and run
-whole scenes from start to end:
+### Rendering with Blender
 
 ```bash
-ctest --preset release -j4
+./blender/render_all.sh stills          # hero stills -> output/renders/stills/
+./blender/render_all.sh video harness   # video -> output/renders/videos/harness.mp4
 ```
 
-## More details
+Available scenes for `video`: `harness`, `handover`, `franka`, `knot`, `knot_no_self`, `twist_loop`, `ring_hold`, `ring_slip`.
 
-<details>
-<summary>What the tests check</summary>
+---
 
-| Topic | What is checked |
-|---|---|
-| Stretch, bending | strain of a hanging chain; tip deflection of a cantilever, δ = qL⁴/(8B) |
-| Twist | rigid motion gives zero energy, a planar bend zero twist; twist + writhe = applied turns |
-| Solver | every step converges, and the objective never increases within a step |
-| Contact | penetration stays below 5 % of the cable radius, nothing passes through a peg |
-| Friction | tension ratio around a peg, e^{μφ}, and through a ring, e^{μπ} |
-| Self-contact | the knot stays tied (knot determinant) |
-| Harness board | the cable passes all four pegs, stays in the clip, and keeps the expected share of its bend |
-| Robot arms | inverse kinematics within 0.5 mm of the target; no jump of the cable at pick-up or hand-over |
+## Team & References
 
-</details>
+Built by **Rayane Charif Chefchaouni**, **Baudoin Coispeau**, and **Darius Foodeei** (Group N) for *Physically-Based Simulation in Computer Graphics* at ETH Zürich ([project plan](docs/Project_Plan_Cable_Routing.pdf)).
 
-<details>
-<summary>Rendering videos with Blender</summary>
+1. M. Bergou, M. Wardetzky, S. Robinson, B. Audoly, E. Grinspun. *Discrete Elastic Rods.* SIGGRAPH 2008.
+2. M. Bergou, B. Audoly, E. Vouga, M. Wardetzky, E. Grinspun. *Discrete Viscous Threads.* SIGGRAPH 2010.
+3. J. Spillmann, M. Teschner. *CoRdE: Cosserat Rod Elements.* SCA 2007.
+4. F. Bertails et al. *Super-Helices for Predicting the Dynamics of Natural Hair.* SIGGRAPH 2006.
+5. N. Umetani, R. Schmidt, J. Stam. *Position-Based Elastic Rods.* SCA 2014.
 
-This needs Blender, and ffmpeg for videos. The Panda arm meshes are downloaded on first use.
+---
 
-```bash
-./blender/render_all.sh stills          # images of the main scenes -> output/renders/stills/
-./blender/render_all.sh video harness   # 30 fps video -> output/renders/videos/harness.mp4
-```
+## AI Usage
 
-Scene names for `video`: `harness`, `handover`, `franka`, `knot`, `knot_no_self`, `twist_loop`,
-`ring_hold`, `ring_slip`. The script exports each scene once to `output/cache/`; delete the file there
-to export it again after changing the simulation.
-
-Without Blender, tick **record PNGs** in the viewer to save its frames to `output/capture/`.
-
-</details>
-
-<details>
-<summary>Directory layout</summary>
-
-```
-cable-routing-der/
-├─ CMakeLists.txt         cable_core library, cable_sim viewer, export_scene, one executable per test
-├─ CMakePresets.json      release, relwithdebinfo, debug
-├─ cmake/                 dependency fetching (Eigen, GLFW, Polyscope, TinyAD)
-├─ src/                   simulator (cable_core) and viewer (main.cpp)
-├─ tests/                 each .cpp becomes a test executable (return 0 = pass)
-├─ tools/                 export_scene: runs a scene without a window and writes it to JSON
-├─ blender/               offline rendering of the exported scenes
-├─ output/renders/videos/ rendered demo videos (everything else in output/ is ignored)
-└─ docs/                  project plan, README images
-```
-
-Any `.cpp` in `src/` other than `main.cpp` is compiled into `cable_core`; any `.cpp` in `tests/`
-becomes its own test. Re-running CMake is not needed after adding files.
-
-</details>
-
-<details>
-<summary>Source files</summary>
-
-| File in `src/` | Role |
-|---|---|
-| `Types.h` | Eigen aliases, state layout |
-| `Rod.h/.cpp` | state q, v; rest lengths, rest curvature; reference frames |
-| `Frames.h` | parallel transport, reference twist, material frames (templated for TinyAD) |
-| `RodEnergy.h/.cpp` | TinyAD elements: stretch, bend, twist |
-| `Contact.h/.cpp` | peg, U-clip and ring clip distance functions, penalty, lagged friction, collision-free step length |
-| `SelfContact.h/.cpp` | contact of the cable with itself: edge pairs, penalty |
-| `CollisionStep.h` | how far a Newton step may go before the cable hits a ring or another strand |
-| `Plasticity.h` | yield rule on rest curvature |
-| `BoundaryConditions.h/.cpp` | fixed dofs, gradient/Hessian masking |
-| `Gripper.h/.cpp` | scripted waypoints that drive fixed dofs |
-| `Simulator.h/.cpp` | `step()`: predict, Newton with line search, update |
-| `TautRoute.h/.cpp` | shortest path around posts; the harness grippers follow it |
-| `FrankaIK.h` | 7-DOF Franka Emika Panda kinematics (modified DH) and damped least-squares IK |
-| `Scenes.h/.cpp` | all scenes listed above |
-| `ShapeMetrics.h` | how much of its routed shape a cable keeps |
-| `main.cpp` | viewer |
-| `HarnessView.h` | viewer part of the harness board: three materials side by side |
-| `GripperJaws.h`, `BoxMesh.h` | where to draw gripper fingers; box meshes |
-
-**State layout:** each node has 4 unknowns `(x, y, z, θ)`; `θ_i` is the angle of edge `i` (from node `i` to `i+1`).
-The last node's `θ` is unused and fixed.
-
-</details>
-
-<details>
-<summary>Harness board timeline</summary>
-
-Set by `kHarnessTimeline` in `Scenes.h`:
-
-| Until | What happens |
-|---|---|
-| 5.0 s | the tip gripper threads the cable around four pegs on alternating sides; the tail gripper feeds the cable through the dark guide on the left, so only the part in front of it bends |
-| 6.2 s | the tip is lifted over the clip wall and pressed down into the U-clip |
-| 7.3 s | hold, then the tip gripper opens |
-| 8.4 s | pegs and clip alone hold the cable |
-| 8.8 s | pegs and clip sink into the board, like retractable pins (can be switched off) |
-| 11.0 s | the cable relaxes; the thin black line is the routed shape |
-
-</details>
-
-<details>
-<summary>Build presets</summary>
-
-| Preset | Folder | Use |
-|---|---|---|
-| `release` | `build/` | normal use |
-| `relwithdebinfo` | `build-relwithdebinfo/` | profiling |
-| `debug` | `build-debug/` | assertions on; simulations run slowly |
-
-</details>
-
-<details>
-<summary>Course milestones</summary>
-
-| Due | Milestone |
-|---|---|
-| 02.11 | Rod state, stretch, gravity, implicit Euler + Newton, viewer |
-| 09.11 | Bending, finite-difference checks |
-| 16.11 | Time-parallel frames, θ unknowns, twist |
-| 24.11 | **Minimal target:** peg contact, grippers, single-peg routing |
-| 30.11 | Lagged friction, plasticity |
-| 07.12 | **Desired target:** harness board, 3–4 pegs + U-clip, three materials |
-| 15.12 | Tuning, rendering, final presentation |
-
-Bonus: self-contact with friction, ring clip with friction, two-gripper hand-over, Franka Panda
-pick-and-route, offline rendering in Blender.
-
-</details>
-
-<details>
-<summary>References</summary>
-
-1. Bergou, Wardetzky, Robinson, Audoly, Grinspun. *Discrete Elastic Rods.* SIGGRAPH 2008.
-2. Bergou, Audoly, Vouga, Wardetzky, Grinspun. *Discrete Viscous Threads.* SIGGRAPH 2010.
-3. Spillmann, Teschner. *CoRdE: Cosserat Rod Elements.* SCA 2007.
-4. Bertails et al. *Super-Helices for Predicting the Dynamics of Natural Hair.* SIGGRAPH 2006.
-5. Umetani, Schmidt, Stam. *Position-Based Elastic Rods.* SCA 2014.
-
-</details>
+- **Code:** Project scaffolding, porting formulas from research papers into the codebase, accelerating C++ development and debugging, and general code review.
+- **Scene:** Setting up the board, pegs, and U-clips in the viewer.
+- **Rendering:** Porting the rendering pipeline to Blender and setting up the Franka arm visualization (IK remapping was implemented entirely by us).
+- **Presentation:** Capturing videos automatically and generating the final slide layout with Claude (slides were written mainly by hand).

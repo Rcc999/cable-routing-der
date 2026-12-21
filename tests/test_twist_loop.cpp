@@ -9,7 +9,7 @@
 //  3. the default scene, which never touches itself, is the same with and without self-contact.
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <Eigen/Geometry>
 

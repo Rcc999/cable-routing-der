@@ -14,7 +14,7 @@
 
 #include "Check.h"
 #include "FiniteDifferences.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>

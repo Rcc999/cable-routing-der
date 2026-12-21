@@ -15,11 +15,12 @@ option(CABLE_BUILD_TESTS "Build the test executables" ON)
 include(Dependencies)
 
 # ---------------------------------------------------------------------------
-# cable_core: the simulator (everything in src/ except main.cpp).
-# Tests link against it too, so keep viewer code out of it.
+# cable_core: physics engine (src/core/) + routing/robotics scenes (src/scenes/).
+# Tests and headless tools link against it; viewer code lives in src/viewer/.
 # ---------------------------------------------------------------------------
-file(GLOB CABLE_CORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
-list(REMOVE_ITEM CABLE_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+file(GLOB CABLE_CORE_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/scenes/*.cpp")
 
 add_library(cable_core STATIC ${CABLE_CORE_SOURCES})
 target_include_directories(cable_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -30,9 +31,10 @@ target_compile_options(cable_core PUBLIC
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /bigobj>)
 
 # ---------------------------------------------------------------------------
-# cable_sim: the interactive viewer
+# cable_sim: the interactive Polyscope viewer
 # ---------------------------------------------------------------------------
-add_executable(cable_sim src/main.cpp)
+add_executable(cable_sim src/viewer/main.cpp)
+target_include_directories(cable_sim PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/viewer")
 target_link_libraries(cable_sim PRIVATE cable_core polyscope)
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@
 //     increases out-of-plane buckling response for a given twist.
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>

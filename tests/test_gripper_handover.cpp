@@ -7,7 +7,7 @@
 
 #include "Check.h"
 #include "PegPassing.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>

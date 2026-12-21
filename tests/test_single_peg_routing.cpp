@@ -6,7 +6,7 @@
 //  4. Strains stay realistic (cable does not explode or stretch excessively).
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>

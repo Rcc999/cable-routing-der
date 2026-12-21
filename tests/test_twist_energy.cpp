@@ -10,9 +10,9 @@
 //  7. FD gradient and Hessian match on a general 3D bent, stretched, and twisted rod.
 
 #include "Check.h"
-#include "Frames.h"
-#include "RodEnergy.h"
-#include "Scenes.h"
+#include "core/Frames.h"
+#include "core/RodEnergy.h"
+#include "scenes/Scenes.h"
 
 #include <Eigen/Geometry>
 

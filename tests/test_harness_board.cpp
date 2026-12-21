@@ -10,8 +10,8 @@
 
 #include "Check.h"
 #include "PegPassing.h"
-#include "Scenes.h"
-#include "ShapeMetrics.h"
+#include "scenes/Scenes.h"
+#include "scenes/ShapeMetrics.h"
 
 #include <algorithm>
 #include <array>

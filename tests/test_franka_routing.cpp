@@ -6,13 +6,14 @@
 //     and cable remains 100 % seated in the U-clip after the Panda releases and lifts away.
 
 #include "Check.h"
-#include "FrankaIK.h"
 #include "PegPassing.h"
-#include "Scenes.h"
+#include "scenes/FrankaIK.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <numbers>
 
 int main()
 {
@@ -73,7 +74,7 @@ int main()
     const int pegsPassed = countPassedPegs(*sim);
 
     std::printf("--- Franka pick-and-route: max IK pos err = %.3f mm, max rot err = %.3f deg, grasp jump = %.3f mm\n",
-                1e3 * maxIkPosErr, maxIkRotErr * 180.0 / 3.14159265358979323846, 1e3 * graspJump);
+                1e3 * maxIkPosErr, maxIkRotErr * 180.0 / std::numbers::pi, 1e3 * graspJump);
     check(notConverged == 0, "every step converged (steps that did not)", notConverged);
     check(maxIkPosErr < 5e-4, "Franka IK position error < 0.5 mm [m]", maxIkPosErr);
     check(maxIkRotErr < 1e-2, "Franka IK rotation error < 0.6 deg [rad]", maxIkRotErr);

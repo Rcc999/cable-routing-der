@@ -5,7 +5,7 @@
 //  4. the curve is continuous, has unit speed, and its tangent matches finite differences.
 
 #include "Check.h"
-#include "TautRoute.h"
+#include "scenes/TautRoute.h"
 
 #include <algorithm>
 #include <cmath>

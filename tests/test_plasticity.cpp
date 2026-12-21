@@ -7,10 +7,10 @@
 //  5. elastic vs semi-plastic vs plastic spring-back after bending and releasing a clamped cable.
 
 #include "Check.h"
-#include "Frames.h"
-#include "Plasticity.h"
-#include "RodEnergy.h"
-#include "Simulator.h"
+#include "core/Frames.h"
+#include "core/Plasticity.h"
+#include "core/RodEnergy.h"
+#include "core/Simulator.h"
 
 #include <Eigen/Geometry>
 

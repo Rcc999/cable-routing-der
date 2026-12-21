@@ -4,7 +4,7 @@
 //  3. gradient and Hessian match central finite differences on a random shape.
 
 #include "Check.h"
-#include "RodEnergy.h"
+#include "core/RodEnergy.h"
 
 #include <cmath>
 #include <random>

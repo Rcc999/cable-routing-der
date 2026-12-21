@@ -1,188 +1,18 @@
-#include "Scenes.h"
+// Harness-board and robotics manipulation scenes:
+//   - 4-peg + U-clip harness board (elastic, semi-plastic, plastic comparison)
+//   - Dual-Franka Emika Panda mid-route cable hand-over
+//   - Single 7-DOF Franka Emika Panda pick-and-route
 
-#include "TautRoute.h"
+#include "scenes/SceneHelpers.h"
+#include "scenes/Scenes.h"
+#include "scenes/TautRoute.h"
 
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
-namespace
-{
-
-PlasticityParams plasticityFor(const SceneSettings& settings)
-{
-    PlasticityParams params = makePlasticityPreset(settings.plasticityPreset);
-    if (settings.plasticityPreset == PlasticityPreset::SemiPlastic)
-        params.yieldCurvature = settings.semiPlasticYield;
-    return params;
-}
-
-}  // namespace
-
-std::unique_ptr<Simulator> makeHangingChain(const SceneSettings& settings)
-{
-    const Rod rod = Rod::straight(Vec3(0, 0, 0), Vec3(settings.length, 0, 0), settings.numNodes, settings.material);
-
-    BoundaryConditions bc(rod.numDofs());
-    bc.fixNodePosition(0, Vec3(0, 0, 0));
-    bc.fixAllThetas(rod.q);
-
-    return std::make_unique<Simulator>(rod, bc);
-}
-
-std::unique_ptr<Simulator> makeCantilever(const SceneSettings& settings)
-{
-    const Rod rod = Rod::straight(Vec3(0, 0, 0), Vec3(settings.length, 0, 0), settings.numNodes, settings.material);
-
-    BoundaryConditions bc(rod.numDofs());
-    bc.fixNodePosition(0, rod.position(0));
-    if (settings.clamp)
-    {
-        bc.fixNodePosition(1, rod.position(1));  // second node fixes the tangent direction
-        bc.fixEdgeTheta(0, 0.0);                 // clamped edge cannot spin about its axis
-    }
-    bc.fixUnusedLastTheta(rod.numNodes());
-
-    return std::make_unique<Simulator>(rod, bc);
-}
-
-std::unique_ptr<Simulator> makeTwistBuckling(const SceneSettings& settings)
-{
-    Rod rod = Rod::straight(Vec3(0, 0, 0), Vec3(settings.length, 0, 0), settings.numNodes, settings.material);
-
-    // Tiny out-of-line perturbation (1e-4 * L) breaks perfect axial symmetry so
-    // Newton leaves the unstable straight equilibrium once twist exceeds the threshold.
-    const int n = rod.numNodes();
-    for (int i = 2; i < n - 2; ++i)
-    {
-        const double s = static_cast<double>(i) / (n - 1);
-        rod.q[Rod::dofX(i) + 2] += 1e-4 * settings.length * std::sin(std::numbers::pi * s);
-    }
-    rod.updateFrames();
-
-    BoundaryConditions bc(rod.numDofs());
-    // Left end: fixed clamp (nodes 0, 1 and edge 0 angle).
-    bc.fixNodePosition(0, rod.position(0));
-    bc.fixNodePosition(1, rod.position(1));
-    bc.fixEdgeTheta(0, 0.0);
-    bc.fixUnusedLastTheta(n);
-
-    // Right end: kinematic gripper controlling nodes N-1, N-2 and edge N-2 angle.
-    const double lEnd = rod.restEdgeLength(n - 2);
-    Gripper gripper(n - 1, n - 2, n - 2, lEnd);
-    gripper.setSmoothstep(true);
-
-    const double totalTwist = 2.0 * std::numbers::pi * settings.twistTurns;
-    const double xStart = settings.length;
-    const double xEnd = settings.length * (1.0 - settings.slackFraction);
-
-    // Phase 1 (0 -> 1.2 s): wind up most of the twist at full length.
-    // Phase 2 (1.2 -> 3.2 s): finish twisting while bringing the clamp inward to pop into a 3D loop.
-    gripper.addWaypoint({0.0, Vec3(xStart, 0, 0), Vec3(-1, 0, 0), 0.0});
-    gripper.addWaypoint({1.2, Vec3(xStart, 0, 0), Vec3(-1, 0, 0), 0.7 * totalTwist});
-    gripper.addWaypoint({3.2, Vec3(xEnd, 0, 0), Vec3(-1, 0, 0), totalTwist});
-    gripper.apply(0.0, bc);
-
-    // With a lot of twist and slack the loop closes on itself and winds up further.
-    ContactScene contact;
-    contact.stiffness = 2e7;
-    contact.selfContact = settings.selfContact;
-    contact.selfFriction = settings.selfFriction;
-
-    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripper});
-    sim->gravity = Vec3::Zero();
-    sim->timeStep = 1.0 / 60.0;
-    sim->newton.maxIterations = 100;
-    sim->newton.tryInertiaShift = true;
-    return sim;
-}
-
-std::unique_ptr<Simulator> makeSinglePegRouting(const SceneSettings& settings)
-{
-    const double L = settings.length;
-    const double r = settings.material.radius;
-    const double R = settings.pegRadius;
-    const double zCable = r;
-
-    Rod rod = Rod::straight(Vec3(0, 0, zCable), Vec3(L, 0, zCable), settings.numNodes, settings.material);
-    const int n = rod.numNodes();
-
-    // Left end clamped horizontally along +x.
-    BoundaryConditions bc(rod.numDofs());
-    bc.fixNodePosition(0, rod.position(0));
-    bc.fixNodePosition(1, rod.position(1));
-    bc.fixEdgeTheta(0, 0.0);
-    bc.fixUnusedLastTheta(n);
-
-    // Fixed vertical peg sitting on the harness board z = 0, positioned just above
-    // the initial straight cable (+y side) with clean initial clearance.
-    ContactScene contact;
-    contact.board.enabled = true;
-    contact.board.z = 0.0;
-    contact.stiffness = 5e6;
-    contact.pegFriction = settings.pegFriction;
-    contact.boardFriction = settings.boardFriction;
-
-    Peg peg;
-    const double xPeg = 0.45 * L;
-    const double yPeg = R + r + 0.004;  // 4 mm initial clearance above the cable
-    peg.center = Vec3(xPeg, yPeg, 0.025);
-    peg.axis = Vec3::UnitZ();
-    peg.radius = R;
-    peg.halfHeight = 0.025;
-    contact.pegs.push_back(peg);
-
-    // Compute the exact circle involute trajectory for wrapping an inextensible cable
-    // of length L counter-clockwise around the peg of effective radius rEff = R + r.
-    const double rEff = R + r;
-    const double D = std::hypot(xPeg, yPeg);
-    const double lTangent = std::sqrt(std::max(1e-12, D * D - rEff * rEff));
-    const double gamma = std::atan2(yPeg, xPeg);
-    const double thetaLine = gamma - std::asin(std::clamp(rEff / D, -1.0, 1.0));
-    const double phi0 = thetaLine - 0.5 * std::numbers::pi;
-
-    auto involutePoint = [&](double alpha) -> Vec3
-    {
-        const double phi = phi0 + alpha;
-        const Vec2 normal(std::cos(phi), std::sin(phi));
-        const Vec2 tangent(-std::sin(phi), std::cos(phi));
-        const double lTail = std::max(0.02 * L, L - lTangent - rEff * alpha);
-        const Vec2 pos = Vec2(xPeg, yPeg) + rEff * normal + lTail * tangent;
-        return Vec3(pos.x(), pos.y(), zCable);
-    };
-
-    // Pinned right-end gripper: starts at the straight tip, gently makes contact at
-    // alpha = 0, then sweeps along the involute up to wrapDegrees.
-    Gripper gripper(n - 1);
-    gripper.addWaypoint({0.0, rod.position(n - 1), Vec3(-1, 0, 0), 0.0});
-    gripper.addWaypoint({0.3, involutePoint(0.0), Vec3(-1, 0, 0), 0.0});
-
-    const double maxAlpha = settings.wrapDegrees * std::numbers::pi / 180.0;
-    const int numSamples = 48;
-    const double tStart = 0.3;
-    const double tEnd = 3.3;
-    for (int k = 1; k <= numSamples; ++k)
-    {
-        const double s = static_cast<double>(k) / numSamples;
-        // Smoothstep timing so gripper accelerates and decelerates gently.
-        const double eased = s * s * (3.0 - 2.0 * s);
-        const double t = tStart + s * (tEnd - tStart);
-        gripper.addWaypoint({t, involutePoint(eased * maxAlpha), Vec3(-1, 0, 0), 0.0});
-    }
-    if (settings.releaseAfterWrap)
-    {
-        // Hold briefly after finishing the wrap so plasticity settles, then release.
-        const double tRelease = tEnd + 0.5;
-        gripper.addWaypoint({tRelease, involutePoint(maxAlpha), Vec3(-1, 0, 0), 0.0});
-        gripper.setReleaseTime(tRelease);
-    }
-    gripper.apply(0.0, bc);
-
-    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripper});
-    sim->timeStep = 1.0 / 60.0;
-    sim->plasticity = plasticityFor(settings);
-    return sim;
-}
+using scene_helpers::plasticityFor;
+using scene_helpers::smoothstep;
 
 SceneSettings harnessSettings()
 {
@@ -196,18 +26,18 @@ SceneSettings harnessSettings()
 namespace
 {
 
-// Eases in and out: 0 for x <= 0, 1 for x >= 1.
-double smoothstep(double x)
-{
-    x = std::clamp(x, 0.0, 1.0);
-    return x * x * (3.0 - 2.0 * x);
-}
-
 // Cable length a route needs: a little more than a tight string for every radian of wrap,
 // because a cable with bending stiffness curves onto and off a peg gradually.
 double neededLength(const TautRoute& route)
 {
     return route.length() + 1e-3 * route.totalTurn();
+}
+
+// Quadratic Bezier curve from p0 through control point p1 to p2.
+Vec3 quadBezier(const Vec3& p0, const Vec3& p1, const Vec3& p2, double u)
+{
+    const double v = 1.0 - u;
+    return v * v * p0 + 2.0 * v * u * p1 + u * u * p2;
 }
 
 // The board that the harness, hand-over and Franka scenes share: a feed guide, four pegs in a
@@ -547,25 +377,22 @@ FrankaTarget frankaTargetAt(const Simulator& sim, double time, const Vec3& board
     FrankaTarget out;
     if (time < kFrankaTimeline.descend)
     {
-        // Swoop smoothly from poised hover down to the cable tip with fingers open.
         const double u = smoothstep(time / kFrankaTimeline.descend);
         const Vec3 mid = graspWp.position + Vec3(0.0, 0.0, 0.09);
-        // Quadratic Bezier: startHover -> mid -> graspWp.position (clean vertical final approach!)
-        out.tcp.position = (1.0 - u) * (1.0 - u) * startHover + 2.0 * (1.0 - u) * u * mid + u * u * graspWp.position;
+        out.tcp.position = quadBezier(startHover, mid, graspWp.position, u);
         out.tcp.rotation = franka::topDownGraspRotation(graspWp.tangent);
         out.fingerOpen = maxOpen;
     }
     else if (time < kFrankaTimeline.grasp)
     {
-        // Hold at the cable tip while closing the Panda Hand fingers smoothly.
-        const double u = smoothstep((time - kFrankaTimeline.descend) / (kFrankaTimeline.grasp - kFrankaTimeline.descend));
+        const double u =
+            smoothstep((time - kFrankaTimeline.descend) / (kFrankaTimeline.grasp - kFrankaTimeline.descend));
         out.tcp.position = graspWp.position;
         out.tcp.rotation = franka::topDownGraspRotation(graspWp.tangent);
         out.fingerOpen = (1.0 - u) * maxOpen;
     }
     else if (time < kFrankaTimeline.released)
     {
-        // Actively routing the cable through pegs and pressing into the U-clip.
         const GripperWaypoint wp = tip.evaluate(time);
         out.tcp.position = wp.position;
         out.tcp.rotation = franka::topDownGraspRotation(wp.tangent);
@@ -573,13 +400,11 @@ FrankaTarget frankaTargetAt(const Simulator& sim, double time, const Vec3& board
     }
     else
     {
-        // Open fingers (0.25 s), then lift cleanly straight up and glide to poised hover.
         const double since = time - kFrankaTimeline.released;
         const double openU = smoothstep(since / 0.25);
         const double liftU = smoothstep((since - 0.22) / 1.05);
         const Vec3 liftMid = releaseWp.position + Vec3(0.0, 0.0, 0.11);
-        out.tcp.position =
-            (1.0 - liftU) * (1.0 - liftU) * releaseWp.position + 2.0 * (1.0 - liftU) * liftU * liftMid + liftU * liftU * endHover;
+        out.tcp.position = quadBezier(releaseWp.position, liftMid, endHover, liftU);
         out.tcp.rotation = franka::topDownGraspRotation(releaseWp.tangent);
         out.fingerOpen = openU * maxOpen;
     }
@@ -609,7 +434,7 @@ std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double
     const double maxOpen = 0.020;
     const double leanHandover = 0.42;  // ~24 deg outward wrist lean for crisp dual-arm clearance
 
-    // --- Left Panda (Arm A): routes Pegs 1 & 2, leans left for hand-over, then retracts left-rear ---
+    // Left Panda (Arm A): routes Pegs 1 & 2, leans left for hand-over, then retracts left-rear.
     FrankaTarget targetA;
     if (time < kHandoverTimeline.releaseA)
     {
@@ -627,13 +452,12 @@ std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double
         const double liftU = smoothstep((since - 0.22) / 1.15);
         const Vec3 mid = rel.position + Vec3(-0.07, 0.04, 0.15);
         const Vec3 homeA = boardOffset + Vec3(-0.04, 0.14, 0.26);
-        targetA.tcp.position = (1.0 - liftU) * (1.0 - liftU) * rel.position + 2.0 * (1.0 - liftU) * liftU * mid +
-                               liftU * liftU * homeA;
+        targetA.tcp.position = quadBezier(rel.position, mid, homeA, liftU);
         targetA.tcp.rotation = leanedGrasp(-rel.tangent, +(1.0 - liftU) * leanHandover);
         targetA.fingerOpen = openU * maxOpen;
     }
 
-    // --- Right Panda (Arm B): hovers right-rear, descends leaned right onto tip, routes Pegs 3 & 4 + U-clip ---
+    // Right Panda (Arm B): hovers right-rear, descends leaned right onto tip, routes Pegs 3 & 4 + U-clip.
     FrankaTarget targetB;
     const GripperWaypoint graspWp = gB.evaluate(kHandoverTimeline.graspB);
     const Vec3 homeB = boardOffset + Vec3(0.48, 0.14, 0.26);
@@ -650,8 +474,7 @@ std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double
     {
         const double u = smoothstep((time - approachStart) / (closeStart - approachStart));
         const Vec3 mid = graspWp.position + Vec3(0.06, 0.03, 0.13);
-        targetB.tcp.position =
-            (1.0 - u) * (1.0 - u) * homeB + 2.0 * (1.0 - u) * u * mid + u * u * graspWp.position;
+        targetB.tcp.position = quadBezier(homeB, mid, graspWp.position, u);
         targetB.tcp.rotation = leanedGrasp(graspWp.tangent, -leanHandover);
         targetB.fingerOpen = maxOpen;
     }
@@ -665,7 +488,6 @@ std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double
     else if (time < kHandoverTimeline.released)
     {
         const GripperWaypoint wp = gB.evaluate(time);
-        // Smoothly straighten wrist from -24 deg back to vertical after Arm A releases.
         const double straighten = smoothstep((time - kHandoverTimeline.releaseA) / 1.2);
         targetB.tcp.position = wp.position;
         targetB.tcp.rotation = leanedGrasp(wp.tangent, -(1.0 - straighten) * leanHandover);
@@ -678,163 +500,10 @@ std::array<FrankaTarget, 2> handoverFrankaTargetsAt(const Simulator& sim, double
         const double openU = smoothstep(since / 0.25);
         const double liftU = smoothstep((since - 0.22) / 1.05);
         const Vec3 mid = rel.position + Vec3(0.0, 0.04, 0.12);
-        targetB.tcp.position =
-            (1.0 - liftU) * (1.0 - liftU) * rel.position + 2.0 * (1.0 - liftU) * liftU * mid + liftU * liftU * homeB;
+        targetB.tcp.position = quadBezier(rel.position, mid, homeB, liftU);
         targetB.tcp.rotation = franka::topDownGraspRotation(rel.tangent);
         targetB.fingerOpen = openU * maxOpen;
     }
 
     return {targetA, targetB};
-}
-
-namespace
-{
-
-// Nodes spaced evenly along a polyline, about `spacing` apart.
-MatX3 resampleEvenly(const std::vector<Vec3>& points, double spacing)
-{
-    std::vector<double> arc(points.size(), 0.0);
-    for (size_t i = 1; i < points.size(); ++i)
-        arc[i] = arc[i - 1] + (points[i] - points[i - 1]).norm();
-
-    const int numEdges = static_cast<int>(std::lround(arc.back() / spacing));
-    MatX3 nodes(numEdges + 1, 3);
-    size_t k = 0;
-    for (int i = 0; i <= numEdges; ++i)
-    {
-        const double s = arc.back() * i / numEdges;
-        while (k + 2 < points.size() && arc[k + 1] < s)
-            ++k;
-        const double w = (s - arc[k]) / (arc[k + 1] - arc[k]);
-        nodes.row(i) = ((1.0 - w) * points[k] + w * points[k + 1]).transpose();
-    }
-    return nodes;
-}
-
-}  // namespace
-
-std::unique_ptr<Simulator> makeOverhandKnot(const SceneSettings& settings)
-{
-    const double r = settings.material.radius;
-    const double spacing = 3.0 * r;       // node spacing, fine enough for the tight loop
-    const double loopRadius = 0.028;      // of the loose knot [m]
-    const double braidLength = 0.040;     // x-range over which the two strands wind around each other [m]
-    const double halfSpan = 0.11;         // x of the grippers at the start [m]
-    const double halfSpanPulled = 0.175;  // and at the end [m]
-
-    // An elastic overhand knot is a circular loop in the xz-plane closed by a braid: where the
-    // incoming strand A and the outgoing strand B run side by side, they wind around each other by
-    // three half-turns (a single one would be a plain curl that opens when pulled). On the left A
-    // is the straight tail and B belongs to the loop; on the right it is the other way round.
-    const double half = 0.5 * braidLength;
-    const double gap = 1.5 * r;  // half the distance of the strands in the middle of the braid
-    const auto braid = [&](double x, double phase)
-    {
-        const double u = x / braidLength + 0.5;
-        const double turns = u * u * (3.0 - 2.0 * u);  // starts and ends smoothly
-        const double psi = phase + (3.0 * turns - 0.5) * std::numbers::pi;
-        const double halfRise = 0.5 * (loopRadius - std::sqrt(loopRadius * loopRadius - x * x));
-        const double offset = gap + halfRise;
-        return Vec3(x, offset * std::cos(psi), halfRise + offset * std::sin(psi));
-    };
-
-    std::vector<Vec3> points;
-    const int samples = 400;
-    points.push_back(Vec3(-halfSpan, 0.0, -gap));
-    for (int i = 0; i <= samples; ++i)
-        points.push_back(braid(braidLength * i / samples - half, 0.0));  // strand A
-    const double open = std::asin(half / loopRadius);
-    for (int i = 1; i < samples; ++i)
-    {
-        const double phi = open + (2.0 * std::numbers::pi - 2.0 * open) * i / samples;
-        points.push_back(Vec3(loopRadius * std::sin(phi), 0.0, gap + loopRadius * (1.0 - std::cos(phi))));
-    }
-    for (int i = 0; i <= samples; ++i)
-        points.push_back(braid(braidLength * i / samples - half, std::numbers::pi));  // strand B
-    points.push_back(Vec3(halfSpan, 0.0, -gap));
-
-    const Rod rod(resampleEvenly(points, spacing), settings.material);
-    const int n = rod.numNodes();
-
-    ContactScene contact;
-    contact.stiffness = 2e7;
-    contact.selfContact = settings.selfContact;
-    contact.selfFriction = settings.selfFriction;
-
-    // Pull both ends outwards. The right gripper leaves its edge free to spin, so that no twist
-    // builds up.
-    Gripper left(0, 1, 0, rod.restEdgeLength(0));
-    Gripper right(n - 1, n - 2, -1, rod.restEdgeLength(n - 2));
-    BoundaryConditions bc(rod.numDofs());
-    for (Gripper* g : {&left, &right})
-    {
-        const double side = (g == &left) ? -1.0 : 1.0;
-        const Vec3 inward(-side, 0.0, 0.0);
-        g->setSmoothstep(true);
-        g->addWaypoint({0.0, Vec3(side * halfSpan, 0.0, -gap), inward, 0.0});
-        g->addWaypoint({0.5, Vec3(side * halfSpan, 0.0, -gap), inward, 0.0});
-        g->addWaypoint({kKnotPullEnd, Vec3(side * halfSpanPulled, 0.0, -gap), inward, 0.0});
-        g->apply(0.0, bc);
-    }
-
-    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{left, right});
-    sim->gravity = Vec3::Zero();
-    sim->newton.maxIterations = 100;
-    sim->newton.tryInertiaShift = true;
-    return sim;
-}
-
-SceneSettings ringClipSettings()
-{
-    SceneSettings settings;
-    settings.material.youngsModulus = 2e6;
-    return settings;
-}
-
-std::unique_ptr<Simulator> makeRingClip(const SceneSettings& settings)
-{
-    const double r = settings.material.radius;
-    const double spacing = 0.002;     // less than the contact radius of the wire [m]
-    const double leftLength = 0.28;   // hanging left of the ring at the start [m]
-    const double rightLength = 0.08;  // hanging right of it [m]
-    // Pulled through before the release: leaves the left side 1.5 times as long as the right one.
-    const double pull = leftLength - 0.6 * (leftLength + rightLength);
-
-    // The cable rests on the lowest point of the wire, which is put at the origin.
-    ContactScene contact;
-    contact.stiffness = 2e7;
-    contact.ringFriction = settings.ringFriction;
-    contact.frictionEpsV = 1e-4;  // the cable should hold still after the release, not creep
-    RingClip ring;
-    ring.center = Vec3(0.0, 0.0, ring.ringRadius);
-    contact.rings.push_back(ring);
-
-    // Start as an arch over the wire with both sides hanging straight down.
-    const double archRadius = 0.012;
-    const double top = ring.wireRadius + r;
-    const double halfArch = 0.5 * std::numbers::pi * archRadius;
-    std::vector<Vec3> points = {Vec3(-archRadius, 0.0, top - archRadius - (leftLength - halfArch))};
-    for (int i = 0; i <= 100; ++i)
-    {
-        const double phi = std::numbers::pi * (1.0 - i / 100.0);
-        points.push_back(Vec3(archRadius * std::cos(phi), 0.0, top - archRadius + archRadius * std::sin(phi)));
-    }
-    points.push_back(Vec3(archRadius, 0.0, top - archRadius - (rightLength - halfArch)));
-    const Rod rod(resampleEvenly(points, spacing), settings.material);
-    const int n = rod.numNodes();
-
-    Gripper gripper(n - 1);
-    gripper.setSmoothstep(true);
-    const Vec3 start = rod.position(n - 1);
-    gripper.addWaypoint({0.0, start, Vec3::UnitZ(), 0.0});
-    gripper.addWaypoint({0.5, start, Vec3::UnitZ(), 0.0});
-    gripper.addWaypoint({2.0, start - Vec3(0.0, 0.0, pull), Vec3::UnitZ(), 0.0});
-    gripper.setReleaseTime(kRingReleaseTime);
-
-    BoundaryConditions bc(rod.numDofs());
-    gripper.apply(0.0, bc);
-
-    auto sim = std::make_unique<Simulator>(rod, bc, contact, std::vector<Gripper>{gripper});
-    sim->newton.maxIterations = 100;
-    return sim;
 }

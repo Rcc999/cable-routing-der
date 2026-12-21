@@ -316,8 +316,8 @@ template <typename T>
 T segmentRingPenalty(const Eigen::Vector3<T>& a, const Eigen::Vector3<T>& b, const RingClip& ring,
                      double cableRadius, double edgeLength, double stiffness)
 {
-    const Vec3 aVal = TinyAD::to_passive(a);
-    const Vec3 bVal = TinyAD::to_passive(b);
+    const Vec3 aVal(passive(a.x()), passive(a.y()), passive(a.z()));
+    const Vec3 bVal(passive(b.x()), passive(b.y()), passive(b.z()));
     T energy(0.0);
     if (!nearRing(aVal, bVal, ring, cableRadius))
         return energy;

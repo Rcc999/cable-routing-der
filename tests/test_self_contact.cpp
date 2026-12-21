@@ -8,7 +8,7 @@
 //  6. collisionFreeStep stops a strand that would jump through another one, also over many steps.
 
 #include "Check.h"
-#include "Contact.h"
+#include "core/Contact.h"
 #include "FiniteDifferences.h"
 
 #include <Eigen/Geometry>

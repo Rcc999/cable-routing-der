@@ -741,7 +741,6 @@ def main() -> None:
         if out_path.suffix.lower() != ".png":
             out_path = out_path.with_suffix(".png")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        apply_frame(frame_indices[0])
         bpy.context.scene.render.filepath = str(out_path.resolve())
         bpy.ops.render.render(write_still=True)
         print(f"[render_cable] Wrote still frame {frame_indices[0]} -> {out_path}")

@@ -4,7 +4,7 @@
 //  3. the pinned node never moves.
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 

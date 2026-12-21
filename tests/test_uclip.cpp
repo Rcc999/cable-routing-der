@@ -9,8 +9,8 @@
 //  8. retracted fixtures no longer touch the cable.
 
 #include "Check.h"
-#include "Contact.h"
-#include "Simulator.h"
+#include "core/Contact.h"
+#include "core/Simulator.h"
 
 #include <algorithm>
 #include <cmath>

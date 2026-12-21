@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Gripper.h"
+#include "core/Gripper.h"
 
 #include <algorithm>
 #include <array>

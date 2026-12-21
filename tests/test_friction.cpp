@@ -7,9 +7,9 @@
 //     T_pull / T_hold ~= exp(mu * pi) across mu = 0.0, 0.2, 0.35.
 
 #include "Check.h"
-#include "Contact.h"
-#include "Gripper.h"
-#include "Simulator.h"
+#include "core/Contact.h"
+#include "core/Gripper.h"
+#include "core/Simulator.h"
 
 #include <algorithm>
 #include <cmath>

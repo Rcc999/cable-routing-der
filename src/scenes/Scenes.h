@@ -1,7 +1,7 @@
 #pragma once
 
-#include "FrankaIK.h"
-#include "Simulator.h"
+#include "core/Simulator.h"
+#include "scenes/FrankaIK.h"
 
 #include <memory>
 

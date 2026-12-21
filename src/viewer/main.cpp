@@ -1,12 +1,11 @@
-// Viewer: runs a scene and draws it with Polyscope.
-// Polyscope calls `callback` once per frame; when playing, each frame does one
-// simulation step, so with h = 1/60 s the simulation runs in real time.
+// Interactive Polyscope viewer for all cable-routing scenes.
+// Polyscope invokes `callback()` once per frame; while playing, each frame advances
+// the simulation by one step (real time at h = 1/60 s).
 
-#include "BoxMesh.h"
-#include "Frames.h"
-#include "GripperJaws.h"
 #include "HarnessView.h"
-#include "Scenes.h"
+#include "ViewerMeshes.h"
+#include "scenes/GripperJaws.h"
+#include "scenes/Scenes.h"
 
 #include <polyscope/curve_network.h>
 #include <polyscope/point_cloud.h>
@@ -17,40 +16,41 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
-#include <numbers>
 #include <string>
 #include <vector>
 
 namespace
 {
 
-const char* sceneNames[] = {"Hanging cable", "Cantilever", "Twist buckling", "Single-peg routing",
-                            "Harness board", "Overhand knot", "Ring clip", "Gripper hand-over",
-                            "Franka arm routing"};
-const char* sceneSlugs[] = {"hanging", "cantilever", "twist", "single_peg",
-                            "harness", "knot", "ring_clip", "handover", "franka"};
-const char* plasticityNames[] = {"Elastic", "Semi-plastic", "Plastic"};
-constexpr int kTwistScene = 2;
-constexpr int kHarnessScene = 4;
-constexpr int kKnotScene = 5;
-constexpr int kRingScene = 6;
-constexpr int kHandoverScene = 7;
-constexpr int kFrankaScene = 8;
-int sceneIndex = kHarnessScene;
-SceneSettings settings;
-std::unique_ptr<Simulator> sim;  // every scene but the harness board, which has its own view
-HarnessView harness;
-polyscope::CurveNetwork* cable = nullptr;
-polyscope::CurveNetworkEdgeScalarQuantity* strainColors = nullptr;
-polyscope::CurveNetworkNodeScalarQuantity* twistColors = nullptr;
-polyscope::CurveNetworkNodeScalarQuantity* restCurvColors = nullptr;
-polyscope::CurveNetworkEdgeVectorQuantity* frameVectors = nullptr;
-polyscope::PointCloud* gripperCloud = nullptr;
-std::vector<std::array<polyscope::SurfaceMesh*, 2>> jawMeshes;
+enum class SceneId
+{
+    Hanging = 0,
+    Cantilever,
+    TwistBuckling,
+    SinglePeg,
+    HarnessBoard,
+    OverhandKnot,
+    RingClip,
+    GripperHandover,
+    FrankaRouting,
+    Count
+};
+
+constexpr const char* kSceneNames[] = {
+    "Hanging cable", "Cantilever",  "Twist buckling",    "Single-peg routing", "Harness board",
+    "Overhand knot", "Ring clip",   "Gripper hand-over", "Franka arm routing",
+};
+constexpr const char* kSceneSlugs[] = {
+    "hanging", "cantilever", "twist", "single_peg", "harness", "knot", "ring_clip", "handover", "franka",
+};
+constexpr const char* kPlasticityNames[] = {"Elastic", "Semi-plastic", "Plastic"};
+
+static_assert(std::size(kSceneNames) == static_cast<size_t>(SceneId::Count));
+static_assert(std::size(kSceneSlugs) == static_cast<size_t>(SceneId::Count));
+
 struct PolyscopeFrankaArm
 {
     franka::Pose base;
@@ -60,94 +60,31 @@ struct PolyscopeFrankaArm
     polyscope::SurfaceMesh* handBody = nullptr;
     std::array<polyscope::SurfaceMesh*, 2> fingers = {nullptr, nullptr};
 };
+
+// Viewer state
+SceneId activeScene = SceneId::HarnessBoard;
+SceneSettings settings;
+std::unique_ptr<Simulator> sim;  // used by every scene except HarnessBoard
+HarnessView harness;
+polyscope::CurveNetwork* cable = nullptr;
+polyscope::CurveNetworkEdgeScalarQuantity* strainColors = nullptr;
+polyscope::CurveNetworkNodeScalarQuantity* twistColors = nullptr;
+polyscope::CurveNetworkNodeScalarQuantity* restCurvColors = nullptr;
+polyscope::CurveNetworkEdgeVectorQuantity* frameVectors = nullptr;
+polyscope::PointCloud* gripperCloud = nullptr;
+std::vector<std::array<polyscope::SurfaceMesh*, 2>> jawMeshes;
 std::vector<PolyscopeFrankaArm> frankaArms;
 bool playing = false;
 bool recordingFrames = false;
 int recordedFrameCount = 0;
 double timeStep = 1.0 / 60.0;
 
-// Build a closed cylinder mesh for a peg.
-void registerPegMesh(const std::string& name, const Peg& peg, int slices = 32)
+// Draw cables 3x thicker on simple scenes for readability, and at true radius whenever
+// close contact (self-contact, thin wire, robot fingers) must match visually.
+bool drawTrueRadius(SceneId scene)
 {
-    const Vec3 axis = peg.axis.normalized();
-    const Vec3 u = frames::initialDirector(axis);
-    const Vec3 v = axis.cross(u);
-
-    std::vector<Vec3> verts;
-    std::vector<std::array<size_t, 3>> faces;
-
-    const Vec3 bottomCenter = peg.center - peg.halfHeight * axis;
-    const Vec3 topCenter = peg.center + peg.halfHeight * axis;
-
-    // Ring vertices: 0..slices-1 bottom, slices..2*slices-1 top
-    for (int i = 0; i < slices; ++i)
-    {
-        const double a = 2.0 * std::numbers::pi * i / slices;
-        const Vec3 offset = peg.radius * (std::cos(a) * u + std::sin(a) * v);
-        verts.push_back(bottomCenter + offset);
-    }
-    for (int i = 0; i < slices; ++i)
-    {
-        const double a = 2.0 * std::numbers::pi * i / slices;
-        const Vec3 offset = peg.radius * (std::cos(a) * u + std::sin(a) * v);
-        verts.push_back(topCenter + offset);
-    }
-    const size_t bottomIdx = verts.size();
-    verts.push_back(bottomCenter);
-    const size_t topIdx = verts.size();
-    verts.push_back(topCenter);
-
-    for (int i = 0; i < slices; ++i)
-    {
-        const size_t next = (i + 1) % slices;
-        const size_t b0 = i;
-        const size_t b1 = next;
-        const size_t t0 = slices + i;
-        const size_t t1 = slices + next;
-
-        faces.push_back({b0, b1, t1});
-        faces.push_back({b0, t1, t0});
-        faces.push_back({bottomIdx, b1, b0});
-        faces.push_back({topIdx, t0, t1});
-    }
-
-    polyscope::registerSurfaceMesh(name, verts, faces)->setSurfaceColor({0.35, 0.42, 0.52});
-}
-
-// Build the torus mesh of a ring clip.
-void registerRingMesh(const std::string& name, const RingClip& ring, int slices = 48, int sides = 16)
-{
-    const Vec3 axis = ring.axis.normalized();
-    const Vec3 u = frames::initialDirector(axis);
-    const Vec3 v = axis.cross(u);
-
-    std::vector<Vec3> verts;
-    std::vector<std::array<size_t, 4>> faces;
-    for (int i = 0; i < slices; ++i)
-    {
-        const double a = 2.0 * std::numbers::pi * i / slices;
-        const Vec3 radial = std::cos(a) * u + std::sin(a) * v;
-        for (int j = 0; j < sides; ++j)
-        {
-            const double b = 2.0 * std::numbers::pi * j / sides;
-            verts.push_back(ring.center + (ring.ringRadius + ring.wireRadius * std::cos(b)) * radial +
-                            ring.wireRadius * std::sin(b) * axis);
-            const size_t i1 = (i + 1) % slices, j1 = (j + 1) % sides;
-            faces.push_back({static_cast<size_t>(i) * sides + j, i1 * sides + j, i1 * sides + j1,
-                             static_cast<size_t>(i) * sides + j1});
-        }
-    }
-    auto* mesh = polyscope::registerSurfaceMesh(name, verts, faces);
-    mesh->setSurfaceColor({0.22, 0.28, 0.36});
-    mesh->setSmoothShade(true);
-}
-
-// Cables are drawn three times too thick to be visible from afar, except where the cable touches
-// itself or a thin wire: only the true radius shows that surfaces meet without overlapping.
-bool drawTrueRadius()
-{
-    return sceneIndex == kTwistScene || sceneIndex == kKnotScene || sceneIndex == kRingScene ||
-           sceneIndex == kHandoverScene || sceneIndex == kFrankaScene;
+    return scene == SceneId::TwistBuckling || scene == SceneId::OverhandKnot || scene == SceneId::RingClip ||
+           scene == SceneId::GripperHandover || scene == SceneId::FrankaRouting;
 }
 
 void updateJawMeshes()
@@ -157,7 +94,9 @@ void updateJawMeshes()
 
     for (size_t g = 0; g < sim->grippers().size(); ++g)
     {
-        if ((sceneIndex == kFrankaScene && g == 0) || (sceneIndex == kHandoverScene && g < 2))
+        const bool drivenByFranka =
+            (activeScene == SceneId::FrankaRouting && g == 0) || (activeScene == SceneId::GripperHandover && g < 2);
+        if (drivenByFranka)
         {
             jawMeshes[g][0]->setEnabled(false);
             jawMeshes[g][1]->setEnabled(false);
@@ -166,7 +105,7 @@ void updateJawMeshes()
         const JawPose pose = jawPose(sim->grippers()[g], sim->time(), sim->rod().material().radius);
         for (int side = 0; side < 2; ++side)
         {
-            jawMeshes[g][side]->updateVertexPositions(boxVertices(pose.centers[side], kJawHalf, pose.axes));
+            jawMeshes[g][side]->updateVertexPositions(viewer::boxVertices(pose.centers[side], kJawHalf, pose.axes));
             jawMeshes[g][side]->setEnabled(pose.visible);
         }
     }
@@ -178,9 +117,9 @@ void updateFrankaMeshes()
         return;
 
     std::vector<FrankaTarget> targets;
-    if (sceneIndex == kFrankaScene)
+    if (activeScene == SceneId::FrankaRouting)
         targets = {frankaTargetAt(*sim, sim->time())};
-    else if (sceneIndex == kHandoverScene)
+    else if (activeScene == SceneId::GripperHandover)
     {
         const auto pair = handoverFrankaTargetsAt(*sim, sim->time());
         targets = {pair[0], pair[1]};
@@ -189,7 +128,7 @@ void updateFrankaMeshes()
         return;
 
     const double r = sim->rod().material().radius;
-    const Vec3 fHalf(0.0085, 0.0032, 0.027);
+    const Vec3 fingerHalf(0.0085, 0.0032, 0.027);
     for (size_t a = 0; a < frankaArms.size(); ++a)
     {
         PolyscopeFrankaArm& arm = frankaArms[a];
@@ -217,12 +156,12 @@ void updateFrankaMeshes()
         const Vec3 zHand = RHand.col(2);
 
         arm.handBody->updateVertexPositions(
-            boxVertices(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
+            viewer::boxVertices(pFlange + 0.028 * zHand, Vec3(0.019, 0.056, 0.027), axes));
         for (int side = 0; side < 2; ++side)
         {
             const double sign = (side == 0) ? 1.0 : -1.0;
-            const Vec3 center = pTcp - 0.023 * zHand + sign * (r + fHalf.y() + targets[a].fingerOpen) * yHand;
-            arm.fingers[side]->updateVertexPositions(boxVertices(center, fHalf, axes));
+            const Vec3 center = pTcp - 0.023 * zHand + sign * (r + fingerHalf.y() + targets[a].fingerOpen) * yHand;
+            arm.fingers[side]->updateVertexPositions(viewer::boxVertices(center, fingerHalf, axes));
         }
     }
 }
@@ -231,14 +170,14 @@ void saveCapturedFrame()
 {
     if (!recordingFrames)
         return;
-    const std::filesystem::path dir = std::filesystem::path("output") / "capture" / sceneSlugs[sceneIndex];
+    const char* slug = kSceneSlugs[static_cast<int>(activeScene)];
+    const std::filesystem::path dir = std::filesystem::path("output") / "capture" / slug;
     std::filesystem::create_directories(dir);
     char buf[64];
     std::snprintf(buf, sizeof(buf), "frame_%06d.png", recordedFrameCount++);
     polyscope::screenshot((dir / buf).string(), false);
 }
 
-// Send current node positions, strains, twists, material directors, and gripper markers to Polyscope.
 void updateCable()
 {
     cable->updateNodePositions(sim->rod().positions());
@@ -255,8 +194,7 @@ void updateCable()
         bool anyActive = false;
         for (const Gripper& g : sim->grippers())
         {
-            if (g.isActive(sim->time()))
-                anyActive = true;
+            anyActive = anyActive || g.isActive(sim->time());
             gripperPos.push_back(sim->rod().position(g.node()));
         }
         gripperCloud->updatePointPositions(gripperPos);
@@ -264,35 +202,52 @@ void updateCable()
     }
 }
 
-// Draw scene-specific fixtures: cantilever wall, board, pegs, rings, gripper path.
+void registerPolyscopeFranka(const std::string& tag, const franka::Pose& basePose, const FrankaTarget& initTarget)
+{
+    PolyscopeFrankaArm arm;
+    arm.base = basePose;
+    arm.joints = franka::solveIK(initTarget.tcp, franka::homeJoints(), basePose, franka::homeJoints(), 200);
+    arm.links = polyscope::registerCurveNetworkLine(tag + "_arm", std::vector<Vec3>(8, basePose.position));
+    arm.links->setRadius(0.040, false);
+    arm.links->setColor({0.94, 0.95, 0.96});
+    arm.jointCloud = polyscope::registerPointCloud(tag + "_joints", std::vector<Vec3>(4, basePose.position));
+    arm.jointCloud->setPointRadius(0.054, false);
+    arm.jointCloud->setPointColor({0.14, 0.15, 0.17});
+    arm.handBody = viewer::addBox(tag + "_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
+    for (int side = 0; side < 2; ++side)
+        arm.fingers[side] = viewer::addBox(tag + "_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
+                                           Mat3::Identity(), {0.42, 0.46, 0.52});
+    frankaArms.push_back(arm);
+}
+
 void drawFixtures()
 {
-    if (sceneIndex == 1)
+    if (activeScene == SceneId::Cantilever)
     {
         const double s = 0.1 * settings.length;
         const double t = 0.02 * settings.length;
-        addBox("wall", Vec3(-0.5 * t, 0.0, 0.0), Vec3(0.5 * t, s, s), Mat3::Identity(), {0.55, 0.55, 0.55});
+        viewer::addBox("wall", Vec3(-0.5 * t, 0.0, 0.0), Vec3(0.5 * t, s, s), Mat3::Identity(), {0.55, 0.55, 0.55});
     }
 
     const ContactScene& cs = sim->contactScene();
     for (size_t p = 0; p < cs.pegs.size(); ++p)
-        registerPegMesh("peg_" + std::to_string(p), cs.pegs[p]);
+        viewer::addPeg("peg_" + std::to_string(p), cs.pegs[p]);
     for (size_t k = 0; k < cs.rings.size(); ++k)
-        registerRingMesh("ring_" + std::to_string(k), cs.rings[k]);
+        viewer::addRing("ring_" + std::to_string(k), cs.rings[k]);
 
     if (cs.board.enabled)
     {
-        if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
+        if (activeScene == SceneId::GripperHandover || activeScene == SceneId::FrankaRouting)
         {
-            addBox("board", Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), Mat3::Identity(),
+            viewer::addBox("board", Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), Mat3::Identity(),
                            {0.90, 0.91, 0.92});
         }
         else
         {
             const double L = settings.length;
             const double t = 0.008;
-            addBox("board", Vec3(0.5 * L, 0.15 * L, cs.board.z - 0.5 * t), Vec3(0.65 * L, 0.5 * L, 0.5 * t),
-                   Mat3::Identity(), {0.82, 0.82, 0.80});
+            viewer::addBox("board", Vec3(0.5 * L, 0.15 * L, cs.board.z - 0.5 * t), Vec3(0.65 * L, 0.5 * L, 0.5 * t),
+                           Mat3::Identity(), {0.82, 0.82, 0.80});
         }
     }
 
@@ -305,57 +260,40 @@ void drawFixtures()
         {
             const Vec3 center = clip.center + clip.axes.transpose() * clip.plates[k].center;
             const Vec3 half = clip.plates[k].half + Vec3::Constant(clip.wallRadius);
-            addBox(prefix + std::to_string(c) + "_" + std::to_string(k), center, half, clip.axes, color);
+            viewer::addBox(prefix + std::to_string(c) + "_" + std::to_string(k), center, half, clip.axes, color);
         }
     }
 
     jawMeshes.clear();
     frankaArms.clear();
-    const auto registerPolyscopeFranka = [&](const std::string& tag, const franka::Pose& basePose,
-                                             const FrankaTarget& initTarget)
-    {
-        PolyscopeFrankaArm arm;
-        arm.base = basePose;
-        arm.joints = franka::solveIK(initTarget.tcp, franka::homeJoints(), basePose, franka::homeJoints(), 200);
-        arm.links = polyscope::registerCurveNetworkLine(tag + "_arm", std::vector<Vec3>(8, basePose.position));
-        arm.links->setRadius(0.040, false);
-        arm.links->setColor({0.94, 0.95, 0.96});
-        arm.jointCloud = polyscope::registerPointCloud(tag + "_joints", std::vector<Vec3>(4, basePose.position));
-        arm.jointCloud->setPointRadius(0.054, false);
-        arm.jointCloud->setPointColor({0.14, 0.15, 0.17});
-        arm.handBody = addBox(tag + "_hand", Vec3::Zero(), Vec3::Ones(), Mat3::Identity(), {0.92, 0.93, 0.95});
-        for (int side = 0; side < 2; ++side)
-            arm.fingers[side] = addBox(tag + "_finger_" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
-                                               Mat3::Identity(), {0.42, 0.46, 0.52});
-        frankaArms.push_back(arm);
-    };
-    const auto makeHiddenPair = [&](const std::string& tag)
+
+    const auto makeHiddenPair = [](const std::string& tag)
     {
         std::array<polyscope::SurfaceMesh*, 2> pair{};
         for (int side = 0; side < 2; ++side)
         {
-            pair[side] = addBox(tag + "_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
+            pair[side] = viewer::addBox(tag + "_" + std::to_string(side), Vec3::Zero(), Vec3::Constant(1e-4),
                                         Mat3::Identity(), {0.1, 0.1, 0.1});
             pair[side]->setEnabled(false);
         }
         return pair;
     };
-    const auto makeTailPair = [&]
+    const auto makeTailPair = []
     {
         std::array<polyscope::SurfaceMesh*, 2> pair{};
         for (int side = 0; side < 2; ++side)
-            pair[side] = addBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(),
-                                        Mat3::Identity(), {0.16, 0.17, 0.20});
+            pair[side] = viewer::addBox("tail_f" + std::to_string(side), Vec3::Zero(), Vec3::Ones(), Mat3::Identity(),
+                                        {0.16, 0.17, 0.20});
         return pair;
     };
 
-    if (sceneIndex == kFrankaScene)
+    if (activeScene == SceneId::FrankaRouting)
     {
         registerPolyscopeFranka("franka", franka::defaultHarnessBasePose(), frankaTargetAt(*sim, 0.0));
         jawMeshes.push_back(makeHiddenPair("tip_hidden"));
         jawMeshes.push_back(makeTailPair());
     }
-    else if (sceneIndex == kHandoverScene)
+    else if (activeScene == SceneId::GripperHandover)
     {
         const auto bases = handoverFrankaBases();
         const auto targets = handoverFrankaTargetsAt(*sim, 0.0);
@@ -371,11 +309,10 @@ void drawFixtures()
         for (const Gripper& g : sim->grippers())
             gripperPos.push_back(sim->rod().position(g.node()));
         gripperCloud = polyscope::registerPointCloud("grippers", gripperPos);
-        gripperCloud->setPointRadius((drawTrueRadius() ? 3.0 : 5.5) * settings.material.radius, false);
+        gripperCloud->setPointRadius((drawTrueRadius(activeScene) ? 3.0 : 5.5) * settings.material.radius, false);
         gripperCloud->setPointColor({0.15, 0.55, 0.85});
 
-        // Show scripted path for single-peg routing.
-        if (sceneIndex == 3 && sim->grippers().front().waypoints().size() >= 2)
+        if (activeScene == SceneId::SinglePeg && sim->grippers().front().waypoints().size() >= 2)
         {
             std::vector<Vec3> path;
             for (const GripperWaypoint& wp : sim->grippers().front().waypoints())
@@ -387,14 +324,80 @@ void drawFixtures()
     }
 }
 
-// (Re)build the scene with the current settings.
+void frameCamera(SceneId scene)
+{
+    const float L = static_cast<float>(settings.length);
+    switch (scene)
+    {
+    case SceneId::TwistBuckling:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.1f * L, -0.4f * L, -0.4f * L),
+                                         glm::vec3(1.1f * L, 0.4f * L, 0.4f * L)};
+        polyscope::state::lengthScale = 1.5f * L;
+        const glm::vec3 center(0.45f * L, 0.0f, 0.0f);
+        polyscope::view::lookAt(center + glm::vec3(0.0f, -1.6f * L, 0.7f * L), center);
+        break;
+    }
+    case SceneId::SinglePeg:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.2f * L, -0.4f * L, -0.05f * L),
+                                         glm::vec3(1.2f * L, 0.7f * L, 0.3f * L)};
+        polyscope::state::lengthScale = 1.5f * L;
+        const glm::vec3 center(0.45f * L, 0.12f * L, 0.02f * L);
+        polyscope::view::lookAt(center + glm::vec3(0.0f, -1.1f * L, 1.35f * L), center);
+        break;
+    }
+    case SceneId::OverhandKnot:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.18f, -0.04f, -0.04f), glm::vec3(0.18f, 0.04f, 0.07f)};
+        polyscope::state::lengthScale = 0.4f;
+        const glm::vec3 center(0.0f, 0.0f, 0.015f);
+        polyscope::view::lookAt(center + glm::vec3(0.0f, -0.30f, 0.08f), center);
+        break;
+    }
+    case SceneId::RingClip:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.08f, -0.08f, -0.28f), glm::vec3(0.08f, 0.08f, 0.02f)};
+        polyscope::state::lengthScale = 0.4f;
+        const glm::vec3 center(0.0f, 0.0f, -0.11f);
+        polyscope::view::lookAt(center + glm::vec3(0.12f, -0.34f, 0.08f), center);
+        break;
+    }
+    case SceneId::GripperHandover:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.35f, -0.25f, -0.05f), glm::vec3(0.85f, 0.65f, 0.75f)};
+        polyscope::state::lengthScale = 1.3f;
+        polyscope::view::lookAt(glm::vec3(0.25f, -0.96f, 0.96f), glm::vec3(0.25f, 0.08f, 0.14f));
+        break;
+    }
+    case SceneId::FrankaRouting:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.35f, -0.25f, -0.05f), glm::vec3(0.75f, 0.65f, 0.75f)};
+        polyscope::state::lengthScale = 1.2f;
+        polyscope::view::lookAt(glm::vec3(0.16f, -0.82f, 0.56f), glm::vec3(0.24f, 0.12f, 0.18f));
+        break;
+    }
+    default:
+    {
+        polyscope::state::boundingBox = {glm::vec3(-0.3f * L, -0.2f * L, -1.1f * L),
+                                         glm::vec3(L, 0.2f * L, 0.1f * L)};
+        polyscope::state::lengthScale = 2.0f * L;
+        const glm::vec3 center(0.35f * L, 0.0f, -0.45f * L);
+        polyscope::view::lookAt(center + glm::vec3(0.0f, -2.6f * L, 0.0f), center);
+        break;
+    }
+    }
+}
+
 void resetScene()
 {
     polyscope::removeAllStructures();
     gripperCloud = nullptr;
     jawMeshes.clear();
+    frankaArms.clear();
     recordedFrameCount = 0;
-    if (sceneIndex == kHarnessScene)
+
+    if (activeScene == SceneId::HarnessBoard)
     {
         harness.build(timeStep);
         return;
@@ -403,30 +406,30 @@ void resetScene()
     settings.numNodes = std::max(settings.numNodes, 3);
     settings.material.youngsModulus = std::max(settings.material.youngsModulus, 1.0);
 
-    switch (sceneIndex)
+    switch (activeScene)
     {
-    case 0:
+    case SceneId::Hanging:
         sim = makeHangingChain(settings);
         break;
-    case 1:
+    case SceneId::Cantilever:
         sim = makeCantilever(settings);
         break;
-    case kTwistScene:
+    case SceneId::TwistBuckling:
         sim = makeTwistBuckling(settings);
         break;
-    case kKnotScene:
+    case SceneId::OverhandKnot:
         sim = makeOverhandKnot(settings);
         break;
-    case kRingScene:
+    case SceneId::RingClip:
         sim = makeRingClip(settings);
         break;
-    case kHandoverScene:
+    case SceneId::GripperHandover:
         sim = makeGripperHandover(settings);
         break;
-    case kFrankaScene:
+    case SceneId::FrankaRouting:
         sim = makeFrankaRouting(settings);
         break;
-    case 3:
+    case SceneId::SinglePeg:
     default:
         sim = makeSinglePegRouting(settings);
         break;
@@ -434,16 +437,16 @@ void resetScene()
     sim->timeStep = timeStep;
 
     cable = polyscope::registerCurveNetworkLine("cable", sim->rod().positions());
-    cable->setRadius((drawTrueRadius() ? 1.0 : 3.0) * settings.material.radius, false);
+    cable->setRadius((drawTrueRadius(activeScene) ? 1.0 : 3.0) * settings.material.radius, false);
     cable->setColor({0.85, 0.45, 0.15});
 
-    // Optional quantities under Structures > cable.
+    // Optional scalar/vector overlays under Structures > cable.
     strainColors = cable->addEdgeScalarQuantity("strain", sim->rod().edgeStrains());
     twistColors = cable->addNodeScalarQuantity("twist [rad]", sim->rod().nodeTwists());
     restCurvColors = cable->addNodeScalarQuantity("rest curvature [1/m]", sim->rod().restCurvatureMagnitudes());
     frameVectors = cable->addEdgeVectorQuantity("material frame m1", sim->rod().materialDirectors());
     frameVectors->setVectorLengthScale(0.015, false);
-    frameVectors->setEnabled(sceneIndex == kTwistScene);
+    frameVectors->setEnabled(activeScene == SceneId::TwistBuckling);
 
     // Dark spheres on statically fixed nodes (excluding moving gripper nodes).
     std::vector<Vec3> fixedNodes;
@@ -465,148 +468,29 @@ void resetScene()
 
     drawFixtures();
     updateCable();
-
-    // Camera framing per scene.
-    const float L = static_cast<float>(settings.length);
-    if (sceneIndex == kTwistScene)
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.1f * L, -0.4f * L, -0.4f * L),
-                                         glm::vec3(1.1f * L, 0.4f * L, 0.4f * L)};
-        polyscope::state::lengthScale = 1.5f * L;
-        const glm::vec3 center(0.45f * L, 0.0f, 0.0f);
-        polyscope::view::lookAt(center + glm::vec3(0.0f, -1.6f * L, 0.7f * L), center);
-    }
-    else if (sceneIndex == 3)
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.2f * L, -0.4f * L, -0.05f * L),
-                                         glm::vec3(1.2f * L, 0.7f * L, 0.3f * L)};
-        polyscope::state::lengthScale = 1.5f * L;
-        const glm::vec3 center(0.45f * L, 0.12f * L, 0.02f * L);
-        polyscope::view::lookAt(center + glm::vec3(0.0f, -1.1f * L, 1.35f * L), center);
-    }
-    else if (sceneIndex == kKnotScene)
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.18f, -0.04f, -0.04f), glm::vec3(0.18f, 0.04f, 0.07f)};
-        polyscope::state::lengthScale = 0.4f;
-        const glm::vec3 center(0.0f, 0.0f, 0.015f);
-        polyscope::view::lookAt(center + glm::vec3(0.0f, -0.30f, 0.08f), center);
-    }
-    else if (sceneIndex == kRingScene)
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.08f, -0.08f, -0.28f), glm::vec3(0.08f, 0.08f, 0.02f)};
-        polyscope::state::lengthScale = 0.4f;
-        const glm::vec3 center(0.0f, 0.0f, -0.11f);
-        polyscope::view::lookAt(center + glm::vec3(0.12f, -0.34f, 0.08f), center);
-    }
-    else if (sceneIndex == kHandoverScene)
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.35f, -0.25f, -0.05f), glm::vec3(0.85f, 0.65f, 0.75f)};
-        polyscope::state::lengthScale = 1.3f;
-        const glm::vec3 center(0.25f, 0.08f, 0.14f);
-        polyscope::view::lookAt(glm::vec3(0.25f, -0.96f, 0.96f), center);
-    }
-    else if (sceneIndex == kFrankaScene)
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.35f, -0.25f, -0.05f), glm::vec3(0.75f, 0.65f, 0.75f)};
-        polyscope::state::lengthScale = 1.2f;
-        const glm::vec3 center(0.24f, 0.12f, 0.18f);
-        polyscope::view::lookAt(glm::vec3(0.16f, -0.82f, 0.56f), center);
-    }
-    else
-    {
-        polyscope::state::boundingBox = {glm::vec3(-0.3f * L, -0.2f * L, -1.1f * L),
-                                         glm::vec3(L, 0.2f * L, 0.1f * L)};
-        polyscope::state::lengthScale = 2.0f * L;
-        const glm::vec3 center(0.35f * L, 0.0f, -0.45f * L);
-        polyscope::view::lookAt(center + glm::vec3(0.0f, -2.6f * L, 0.0f), center);
-    }
+    frameCamera(activeScene);
 }
 
-void callback()
+void drawSceneControls()
 {
-    const ImGuiIO& io = ImGui::GetIO();
-    // Our panel sits on the right, Polyscope puts its own on the left. Both "Simulation" and
-    // "Structures" start folded, whatever imgui.ini remembers from the last run.
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
-    ImGui::SetWindowCollapsed("Structures", true, ImGuiCond_Once);
-    ImGui::Begin("Simulation", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::PushItemWidth(ImGui::GetFontSize() * 8.0f);
-
-    const int previousScene = sceneIndex;
-    if (ImGui::Combo("scene", &sceneIndex, sceneNames, IM_ARRAYSIZE(sceneNames)))
-    {
-        playing = false;
-        // Scenes with custom cable properties switch their material automatically.
-        if (sceneIndex != previousScene)
-        {
-            if (sceneIndex == kRingScene)
-                settings.material = ringClipSettings().material;
-            else if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
-            {
-                settings = harnessSettings();
-                settings.plasticityPreset = PlasticityPreset::SemiPlastic;
-            }
-            else if (previousScene == kRingScene || previousScene == kHandoverScene || previousScene == kFrankaScene)
-                settings.material = SceneSettings{}.material;
-        }
-        resetScene();
-    }
-
-    if (ImGui::Button(playing ? "Pause" : "Play"))
-        playing = !playing;
-    ImGui::SameLine();
-    const bool stepOnce = ImGui::Button("Step");
-    ImGui::SameLine();
-    if (ImGui::Button("Reset"))
-    {
-        playing = false;
-        resetScene();
-    }
-    ImGui::Checkbox("record PNGs (output/capture/)", &recordingFrames);
-    if (recordingFrames)
-        ImGui::Text("captured        %d frames", recordedFrameCount);
-
-    const double hMin = 1e-4, hMax = 1.0;
-    if (ImGui::SliderScalar("h [s]", ImGuiDataType_Double, &timeStep, &hMin, &hMax, "%.4f",
-                            ImGuiSliderFlags_Logarithmic))
-    {
-        if (sceneIndex == kHarnessScene)
-            harness.setTimeStep(timeStep);
-        else
-            sim->timeStep = timeStep;
-    }
-
-    ImGui::SeparatorText("Applied on Reset");
-    if (sceneIndex == kHarnessScene)
-    {
-        harness.settingsPanel();
-        if (playing || stepOnce)
-        {
-            harness.step();
-            saveCapturedFrame();
-        }
-        if (harness.finished())
-            playing = false;
-        harness.statePanel();
-
-        ImGui::PopItemWidth();
-        ImGui::End();
-        return;
-    }
     ImGui::InputDouble("E [Pa]", &settings.material.youngsModulus, 0.0, 0.0, "%.2e");
-    if (sceneIndex != kKnotScene && sceneIndex != kRingScene && sceneIndex != kHandoverScene &&
-        sceneIndex != kFrankaScene)
+
+    const bool configurableNodes = activeScene != SceneId::OverhandKnot && activeScene != SceneId::RingClip &&
+                                   activeScene != SceneId::GripperHandover && activeScene != SceneId::FrankaRouting;
+    if (configurableNodes)
         ImGui::SliderInt("nodes", &settings.numNodes, 3, 200);
-    if (sceneIndex == 1)
+
+    if (activeScene == SceneId::Cantilever)
         ImGui::Checkbox("clamp (fix node 1 too)", &settings.clamp);
-    if (sceneIndex == kTwistScene || sceneIndex == kKnotScene)
+
+    if (activeScene == SceneId::TwistBuckling || activeScene == SceneId::OverhandKnot)
     {
         ImGui::Checkbox("self-contact", &settings.selfContact);
         const double muMin = 0.0, muMax = 0.5;
         ImGui::SliderScalar("self mu", ImGuiDataType_Double, &settings.selfFriction, &muMin, &muMax, "%.2f");
     }
-    if (sceneIndex == kKnotScene)
+
+    if (activeScene == SceneId::OverhandKnot)
     {
         if (ImGui::Button("Self-contact ON"))
         {
@@ -622,7 +506,8 @@ void callback()
             resetScene();
         }
     }
-    if (sceneIndex == kRingScene)
+
+    if (activeScene == SceneId::RingClip)
     {
         const double muMin = 0.0, muMax = 1.0;
         ImGui::SliderScalar("ring mu", ImGuiDataType_Double, &settings.ringFriction, &muMin, &muMax, "%.2f");
@@ -640,7 +525,8 @@ void callback()
             resetScene();
         }
     }
-    if (sceneIndex == kTwistScene)
+
+    if (activeScene == SceneId::TwistBuckling)
     {
         const double tMin = 0.0, tMax = 6.0;
         ImGui::SliderScalar("twist [turns]", ImGuiDataType_Double, &settings.twistTurns, &tMin, &tMax, "%.2f");
@@ -665,16 +551,18 @@ void callback()
             resetScene();
         }
     }
-    if (sceneIndex == kHandoverScene || sceneIndex == kFrankaScene)
+
+    if (activeScene == SceneId::GripperHandover || activeScene == SceneId::FrankaRouting)
     {
         const double muMin = 0.0, muMax = 0.5;
         ImGui::SliderScalar("peg mu", ImGuiDataType_Double, &settings.pegFriction, &muMin, &muMax, "%.2f");
         ImGui::SliderScalar("clip mu", ImGuiDataType_Double, &settings.clipFriction, &muMin, &muMax, "%.2f");
         int presetIdx = static_cast<int>(settings.plasticityPreset);
-        if (ImGui::Combo("plasticity", &presetIdx, plasticityNames, IM_ARRAYSIZE(plasticityNames)))
+        if (ImGui::Combo("plasticity", &presetIdx, kPlasticityNames, IM_ARRAYSIZE(kPlasticityNames)))
             settings.plasticityPreset = static_cast<PlasticityPreset>(presetIdx);
     }
-    if (sceneIndex == 3)
+
+    if (activeScene == SceneId::SinglePeg)
     {
         const double wMin = 60.0, wMax = 270.0;
         ImGui::SliderScalar("wrap [deg]", ImGuiDataType_Double, &settings.wrapDegrees, &wMin, &wMax, "%.0f");
@@ -682,21 +570,14 @@ void callback()
         ImGui::SliderScalar("peg mu", ImGuiDataType_Double, &settings.pegFriction, &muMin, &muMax, "%.2f");
         ImGui::SliderScalar("board mu", ImGuiDataType_Double, &settings.boardFriction, &muMin, &muMax, "%.2f");
         int presetIdx = static_cast<int>(settings.plasticityPreset);
-        if (ImGui::Combo("plasticity", &presetIdx, plasticityNames, IM_ARRAYSIZE(plasticityNames)))
+        if (ImGui::Combo("plasticity", &presetIdx, kPlasticityNames, IM_ARRAYSIZE(kPlasticityNames)))
             settings.plasticityPreset = static_cast<PlasticityPreset>(presetIdx);
         ImGui::Checkbox("release after wrap", &settings.releaseAfterWrap);
     }
+}
 
-    if (playing || stepOnce)
-    {
-        sim->step();
-        updateCable();
-        saveCapturedFrame();
-        if ((sceneIndex == kHandoverScene && sim->time() >= kHandoverTimeline.end) ||
-            (sceneIndex == kFrankaScene && sim->time() >= kFrankaTimeline.end))
-            playing = false;
-    }
-
+void drawSceneState()
+{
     const StepReport& report = sim->lastReport();
     const double kinetic = sim->kineticEnergy();
     const double gravity = sim->gravitationalEnergy();
@@ -708,7 +589,8 @@ void callback()
 
     ImGui::SeparatorText("State");
     ImGui::Text("time            %.3f s", sim->time());
-    if (sceneIndex == kHandoverScene)
+
+    if (activeScene == SceneId::GripperHandover)
     {
         const double t = sim->time();
         const char* phase = "Arm A threading Pegs 1 & 2";
@@ -727,7 +609,8 @@ void callback()
         ImGui::Text("phase           %s", phase);
         ImGui::Text("in clip         %.0f %%", 100.0 * sim->clipSeatedFraction(0));
     }
-    if (sceneIndex == kFrankaScene)
+
+    if (activeScene == SceneId::FrankaRouting)
     {
         const double t = sim->time();
         const char* phase = "Panda approaching cable tip";
@@ -744,22 +627,22 @@ void callback()
         ImGui::Text("phase           %s", phase);
         ImGui::Text("in clip         %.0f %%", 100.0 * sim->clipSeatedFraction(0));
     }
+
     if (sim->time() == 0.0)
         ImGui::Text("Newton          not started");
     else
         ImGui::Text("Newton          %d iter, %s", report.iterations, report.converged ? "converged" : "NOT converged");
     ImGui::Text("leftover force  %.2e N", report.gradientNorm);
     ImGui::Text("max strain      %.2e", sim->rod().edgeStrains().cwiseAbs().maxCoeff());
+
+    const double r = sim->rod().material().radius;
     if (!sim->contactScene().pegs.empty())
-    {
-        const double penRatio = 100.0 * sim->maxPegPenetration() / sim->rod().material().radius;
-        ImGui::Text("peg pen         %.2f %% of r", penRatio);
-    }
+        ImGui::Text("peg pen         %.2f %% of r", 100.0 * sim->maxPegPenetration() / r);
     if (sim->contactScene().selfContact)
-        ImGui::Text("self pen        %.2f %% of r", 100.0 * sim->maxSelfPenetration() / sim->rod().material().radius);
+        ImGui::Text("self pen        %.2f %% of r", 100.0 * sim->maxSelfPenetration() / r);
     if (!sim->contactScene().rings.empty())
     {
-        ImGui::Text("ring pen        %.2f %% of r", 100.0 * sim->maxRingPenetration() / sim->rod().material().radius);
+        ImGui::Text("ring pen        %.2f %% of r", 100.0 * sim->maxRingPenetration() / r);
         if (const auto arc = sim->threadedArcLength(0))
         {
             double length = 0.0;
@@ -768,7 +651,9 @@ void callback()
             ImGui::Text("ring            %.1f mm left | %.1f mm right", 1e3 * *arc, 1e3 * (length - *arc));
         }
         else
+        {
             ImGui::Text("ring            cable ran out");
+        }
     }
     if (sim->contactScene().hasFriction())
         ImGui::Text("fric contacts   %d", sim->activeFrictionContacts());
@@ -786,6 +671,91 @@ void callback()
     if (sim->contactScene().hasFriction())
         ImGui::Text("friction work   %+.3e", friction);
     ImGui::Text("total           %+.3e", kinetic + gravity + stretch + bend + twist + contact);
+}
+
+void callback()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    // Keep our panel on the right and start both panels folded on launch.
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 10.0f, 10.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
+    ImGui::SetWindowCollapsed("Structures", true, ImGuiCond_Once);
+    ImGui::Begin("Simulation", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PushItemWidth(ImGui::GetFontSize() * 8.0f);
+
+    const SceneId previousScene = activeScene;
+    int selected = static_cast<int>(activeScene);
+    if (ImGui::Combo("scene", &selected, kSceneNames, IM_ARRAYSIZE(kSceneNames)))
+    {
+        activeScene = static_cast<SceneId>(selected);
+        playing = false;
+        if (activeScene != previousScene)
+        {
+            if (activeScene == SceneId::RingClip)
+                settings.material = ringClipSettings().material;
+            else if (activeScene == SceneId::GripperHandover || activeScene == SceneId::FrankaRouting)
+            {
+                settings = harnessSettings();
+                settings.plasticityPreset = PlasticityPreset::SemiPlastic;
+            }
+            else if (previousScene == SceneId::RingClip || previousScene == SceneId::GripperHandover ||
+                     previousScene == SceneId::FrankaRouting)
+                settings.material = SceneSettings{}.material;
+        }
+        resetScene();
+    }
+
+    if (ImGui::Button(playing ? "Pause" : "Play"))
+        playing = !playing;
+    ImGui::SameLine();
+    const bool stepOnce = ImGui::Button("Step");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset"))
+    {
+        playing = false;
+        resetScene();
+    }
+    ImGui::Checkbox("record PNGs (output/capture/)", &recordingFrames);
+    if (recordingFrames)
+        ImGui::Text("captured        %d frames", recordedFrameCount);
+
+    const double hMin = 1e-4, hMax = 1.0;
+    if (ImGui::SliderScalar("h [s]", ImGuiDataType_Double, &timeStep, &hMin, &hMax, "%.4f",
+                            ImGuiSliderFlags_Logarithmic))
+    {
+        if (activeScene == SceneId::HarnessBoard)
+            harness.setTimeStep(timeStep);
+        else
+            sim->timeStep = timeStep;
+    }
+
+    ImGui::SeparatorText("Applied on Reset");
+    if (activeScene == SceneId::HarnessBoard)
+    {
+        harness.settingsPanel();
+        if (playing || stepOnce)
+        {
+            harness.step();
+            saveCapturedFrame();
+        }
+        if (harness.finished())
+            playing = false;
+        harness.statePanel();
+    }
+    else
+    {
+        drawSceneControls();
+        if (playing || stepOnce)
+        {
+            sim->step();
+            updateCable();
+            saveCapturedFrame();
+            if ((activeScene == SceneId::GripperHandover && sim->time() >= kHandoverTimeline.end) ||
+                (activeScene == SceneId::FrankaRouting && sim->time() >= kFrankaTimeline.end))
+                playing = false;
+        }
+        drawSceneState();
+    }
 
     ImGui::PopItemWidth();
     ImGui::End();

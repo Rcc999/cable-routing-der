@@ -6,7 +6,7 @@
 //  4. central finite-difference check of ContactEnergy gradient and Hessian.
 
 #include "Check.h"
-#include "Contact.h"
+#include "core/Contact.h"
 
 #include <cmath>
 #include <random>

@@ -5,7 +5,7 @@
 //
 // Scenes:
 //   harness       - 4-peg + U-clip harness board, 3 materials side-by-side (11.0 s)
-//   handover      - Two-gripper hand-over on the harness board (9.8 s)
+//   handover      - Two-gripper hand-over on the harness board (10.6 s)
 //   knot          - Overhand knot with self-contact (5.8 s)
 //   knot_no_self  - Overhand knot without self-contact (5.8 s)
 //   twist_loop    - Self-contacting twist-buckling loop, 6 turns, 100 nodes (4.0 s)
@@ -13,10 +13,10 @@
 //   ring_slip     - Ring clip with mu = 0.10 (runs out after release, 4.5 s)
 //   franka        - 7-DOF Franka Emika Panda picking up and routing the cable (9.6 s)
 
-#include "Contact.h"
-#include "FrankaIK.h"
-#include "GripperJaws.h"
-#include "Scenes.h"
+#include "core/Contact.h"
+#include "scenes/FrankaIK.h"
+#include "scenes/GripperJaws.h"
+#include "scenes/Scenes.h"
 
 #include <algorithm>
 #include <array>

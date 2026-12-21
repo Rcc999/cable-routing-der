@@ -1,9 +1,9 @@
 #pragma once
 
-#include "BoxMesh.h"
-#include "GripperJaws.h"
-#include "Scenes.h"
-#include "ShapeMetrics.h"
+#include "ViewerMeshes.h"
+#include "scenes/GripperJaws.h"
+#include "scenes/Scenes.h"
+#include "scenes/ShapeMetrics.h"
 
 #include <polyscope/curve_network.h>
 #include <polyscope/polyscope.h>
@@ -200,27 +200,6 @@ private:
         board.notConverged += !sim.lastReport().converged;
     }
 
-    static polyscope::SurfaceMesh* addPeg(const std::string& name, const Peg& peg)
-    {
-        constexpr int n = 48;
-        std::vector<Vec3> v;
-        std::vector<std::vector<size_t>> faces(2);
-        for (int i = 0; i < n; ++i)
-        {
-            const double a = 2.0 * std::numbers::pi * i / n;
-            const Vec3 rim = peg.center + peg.radius * Vec3(std::cos(a), std::sin(a), 0.0);
-            v.push_back(rim - peg.halfHeight * Vec3::UnitZ());
-            v.push_back(rim + peg.halfHeight * Vec3::UnitZ());
-            const size_t b = 2 * i, next = 2 * ((i + 1) % n);
-            faces.push_back({b, next, next + 1, b + 1});
-            faces[0].push_back(2 * (n - 1 - i));
-            faces[1].push_back(2 * i + 1);
-        }
-        auto* mesh = polyscope::registerSurfaceMesh(name, v, faces);
-        mesh->setSurfaceColor({0.35, 0.40, 0.44});
-        return mesh;
-    }
-
     void addBoard(PlasticityPreset preset, double timeStep)
     {
         constexpr std::array<std::array<float, 3>, 3> colors = {
@@ -249,11 +228,13 @@ private:
 
         const Mat3 I = Mat3::Identity();
         // Thick enough for the pegs to sink into it without coming out underneath.
-        addBox("board" + tag, offset + Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), I, {0.90, 0.91, 0.92});
+        viewer::addBox("board" + tag, offset + Vec3(-0.02, -0.01, -0.017), Vec3(0.83, 0.1, 0.017), I,
+                       {0.90, 0.91, 0.92});
 
         const ContactScene& scene = board.sim->contactScene();
         for (size_t k = 0; k < scene.pegs.size(); ++k)
-            board.fixtures.push_back({addPeg("peg " + std::to_string(k + 1) + tag, scene.pegs[k]),
+            board.fixtures.push_back({viewer::addPeg("peg " + std::to_string(k + 1) + tag, scene.pegs[k],
+                                                     {0.35f, 0.40f, 0.44f}),
                                       scene.pegs[k].center.z() + scene.pegs[k].halfHeight});
         for (const UClip& uclip : scene.clips)
         {
@@ -264,7 +245,7 @@ private:
             {
                 const Vec3 center = clip.center + clip.axes.transpose() * clip.plates[k].center;
                 const Vec3 half = clip.plates[k].half + Vec3::Constant(clip.wallRadius);
-                auto* plate = addBox(name + std::to_string(k + 1) + tag, center, half, clip.axes, color);
+                auto* plate = viewer::addBox(name + std::to_string(k + 1) + tag, center, half, clip.axes, color);
                 if (clip.retracts)
                     board.fixtures.push_back({plate, center.z() + half.z()});
             }
@@ -273,8 +254,8 @@ private:
         for (int side = 0; side < 2; ++side)
         {
             const std::string name = " finger " + std::to_string(side + 1) + tag;
-            board.tipFingers[side] = addBox("tip" + name, Vec3::Zero(), Vec3::Ones(), I, {0.15, 0.15, 0.17});
-            board.tailFingers[side] = addBox("tail" + name, Vec3::Zero(), Vec3::Ones(), I, {0.15, 0.15, 0.17});
+            board.tipFingers[side] = viewer::addBox("tip" + name, Vec3::Zero(), Vec3::Ones(), I, {0.15, 0.15, 0.17});
+            board.tailFingers[side] = viewer::addBox("tail" + name, Vec3::Zero(), Vec3::Ones(), I, {0.15, 0.15, 0.17});
         }
         boards_.push_back(std::move(board));
     }
@@ -284,7 +265,7 @@ private:
         const JawPose pose = jawPose(gripper, time, settings.material.radius);
         for (int side = 0; side < 2; ++side)
         {
-            fingers[side]->updateVertexPositions(boxVertices(pose.centers[side], kJawHalf, pose.axes));
+            fingers[side]->updateVertexPositions(viewer::boxVertices(pose.centers[side], kJawHalf, pose.axes));
             fingers[side]->setEnabled(pose.visible);
         }
     }

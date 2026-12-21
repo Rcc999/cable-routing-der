@@ -10,7 +10,7 @@
 // leftover force of 1e-9 N (the default) would still leave ~1e-8 m of wobble.
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <cmath>
 

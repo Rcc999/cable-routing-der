@@ -13,7 +13,7 @@
 //  2. against theory with length L - l/2, the error is far smaller.
 
 #include "Check.h"
-#include "Scenes.h"
+#include "scenes/Scenes.h"
 
 #include <cmath>
 #include <cstdio>
